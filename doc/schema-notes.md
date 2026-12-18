@@ -1037,6 +1037,7 @@ echo "All files validated successfully!"
    - Set `init_format` to enable the customization wizard
    - Use `"systemd"` for most Raspberry Pi OS derivatives
    - Use `"cloudinit"` or `"cloudinit-rpi"` for cloud-init based systems
+   - Use `"rpi-preseed"` for images that ship the rpi-preseed package
    - Use `"none"` or `""` to explicitly disable
 
 5. **Compressed Image Formats**
@@ -1056,6 +1057,15 @@ echo "All files validated successfully!"
    - Set `architecture` for proper sorting on device selection
    - Use `capabilities` to enable hardware-specific features
    - Interface capabilities (i2c, spi, etc.) need both device and OS support
+   - OS-only capabilities (rpi_connect, secure_boot, passwordless_sudo, user_required) only need OS support
+   - `user_required` is for an OS that ships with its account locked, such as an rpi-preseed appliance: the wizard offers no way to skip the user step, and Imager refuses to write without a username and password
+
+9. **Licences**
+   - Set `eula_url` on an OS whose vendor requires a licence to be accepted before it is used
+   - The URL must be `https://`; any other scheme is shown to the user as an error in the OS list, and the OS cannot be written
+   - Serve plain UTF-8 text of at most 256 KiB. It is shown as plain text, so markup appears literally
+   - Imager shows the licence on its own step after OS selection and refuses to write the OS until the text it fetched has been accepted
+   - Acceptance is remembered against a SHA-256 of the text, so changing the text asks every user again
 
 ## Common Pitfalls
 
@@ -1136,6 +1146,7 @@ The sizes must be in **bytes**, not megabytes or gigabytes:
 "init_format": "systemd"
 "init_format": "cloudinit"
 "init_format": "cloudinit-rpi"
+"init_format": "rpi-preseed"
 "init_format": "none"
 "init_format": ""  // Empty string to disable
 ```
@@ -1202,7 +1213,7 @@ Before deploying your OS list JSON:
 
 You will need to write a sublist JSON, and test it prior to submission:
 
-General principals you should follow:
+General principles you should follow:
 
 1. Follow the schema strictly
 2. Test with multiple Imager versions
@@ -1211,7 +1222,7 @@ General principals you should follow:
 5. Host images on reliable infrastructure
 6. Keep icons lightweight and properly sized
 
-With those principals in mind, you can then fill out the form: https://forms.gle/U6JkxVfhHkn5ok2X7
+With those principles in mind, you can then fill out the form: https://forms.gle/U6JkxVfhHkn5ok2X7
 
 ## License
 

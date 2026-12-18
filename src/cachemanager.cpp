@@ -8,11 +8,13 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QDir>
+#include <QTemporaryFile>
 #include <QDebug>
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <functional>
 #include "systemmemorymanager.h"
+#include "userfiles.h"
 #include "config.h"
 
 // Hash algorithm used for cache verification (use same as OS list verification)
@@ -161,6 +163,7 @@ void CacheManager::setCustomCacheFile(const QString& cacheFile, const QByteArray
         status.cachedHash = QFile::exists(cacheFile) ? sha256 : QByteArray();
         status.customCacheFile = true;
         status.verificationComplete = false;
+        supersedeVerification();
     });
     
     // Enable caching when custom cache file is set
@@ -186,6 +189,7 @@ void CacheManager::invalidateCache()
         if (!customCache) {
             status.cacheFileName.clear();
         }
+        supersedeVerification();
     });
     
     // Clear settings (but not for custom cache files)
@@ -199,6 +203,7 @@ void CacheManager::invalidateCache()
     }
     
     // Try to remove the cache file
+    PlatformQuirks::InvokingUserFsScope asUser;
     if (!cacheFileName.isEmpty() && QFile::exists(cacheFileName)) {
         if (QFile::remove(cacheFileName)) {
             qDebug() << "Successfully removed corrupted cache file:" << cacheFileName;
@@ -222,6 +227,7 @@ void CacheManager::updateCacheFile(const QByteArray& uncompressedHash, const QBy
         status.verificationComplete = true;
         customCache = status.customCacheFile;
         cacheFileName = status.cacheFileName;
+        supersedeVerification();
     });
     
     // Save settings (but not for custom cache files)
@@ -241,6 +247,8 @@ void CacheManager::startVerification(const QByteArray& expectedHash)
 {
     QString cacheFileName;
     QByteArray hashToVerify;
+    bool alreadyQueued = false;
+    quint64 generation = 0;
     
     updateCacheStatus([&](CacheStatus& status) {
         if (status.customCacheFile) {
@@ -259,11 +267,34 @@ void CacheManager::startVerification(const QByteArray& expectedHash)
         status.cachedHash = expectedHash; // Store the expected uncompressed hash for UI matching
         status.isValid = false;
         status.verificationComplete = false;
+
+        // startWrite() asks again while the startup check of the same file
+        // is still hashing it; a second pass would double the wait.
+        alreadyQueued = verificationQueued_ && queuedFile_ == cacheFileName &&
+                        queuedHash_ == hashToVerify;
+        if (!alreadyQueued) {
+            generation = ++verificationGeneration_;
+            verificationQueued_ = true;
+            queuedFile_ = cacheFileName;
+            queuedHash_ = hashToVerify;
+        }
     });
+
+    if (alreadyQueued) {
+        qDebug() << "Cache verification already queued for" << cacheFileName;
+        return;
+    }
     
     // Start verification on background thread
     QMetaObject::invokeMethod(worker_, "verifyCacheFile", Qt::QueuedConnection,
-                              Q_ARG(QString, cacheFileName), Q_ARG(QByteArray, hashToVerify));
+                              Q_ARG(QString, cacheFileName), Q_ARG(QByteArray, hashToVerify),
+                              Q_ARG(quint64, generation));
+}
+
+void CacheManager::supersedeVerification()
+{
+    ++verificationGeneration_;
+    verificationQueued_ = false;
 }
 
 bool CacheManager::setupCacheForDownload(const QByteArray& expectedHash, qint64 downloadSize, QString& cacheFilePath)
@@ -301,12 +332,18 @@ bool CacheManager::setupCacheForDownload(const QByteArray& expectedHash, qint64 
     return true;
 }
 
-void CacheManager::onVerificationComplete(bool isValid, const QString& fileName, const QByteArray& expectedHash, const QByteArray& computedHash)
+void CacheManager::onVerificationComplete(bool isValid, const QString& fileName, const QByteArray& expectedHash, const QByteArray& computedHash, quint64 generation)
 {
     Q_UNUSED(expectedHash);  // Already stored in status.cacheFileHash
     QByteArray uncompressedHashForUI;
+    bool superseded = false;
     
     updateCacheStatus([&](CacheStatus& status) {
+        if (generation != verificationGeneration_) {
+            superseded = true;
+            return;
+        }
+        verificationQueued_ = false;
         status.isValid = isValid;
         status.verificationComplete = true;
         status.cacheFileName = fileName;
@@ -315,6 +352,11 @@ void CacheManager::onVerificationComplete(bool isValid, const QString& fileName,
         status.computedHash = computedHash;
         uncompressedHashForUI = status.cachedHash; // Get the uncompressed hash for UI update
     });
+
+    if (superseded) {
+        qDebug() << "Ignoring superseded cache verification of" << fileName;
+        return;
+    }
     
     qDebug() << "Cache verification:" << (isValid ? "valid" : "invalid") << fileName
              << "expected:" << expectedHash << "computed:" << computedHash;
@@ -370,7 +412,16 @@ void CacheManager::loadCacheSettings()
     
     settings_.endGroup();
     
+    // The settings file is the user's to edit: anything but our own cache
+    // path would have root hash and then delete a file of their choosing.
+    if (!lastFileName.isEmpty() && lastFileName != getDefaultCacheFilePath()) {
+        qDebug() << "Ignoring cache file outside the cache directory:" << lastFileName;
+        invalidateCache();
+        return;
+    }
+
     // Validate cache file exists and is accessible
+    PlatformQuirks::InvokingUserFsScope asUser;
     if (!lastFileName.isEmpty() && !lastHash.isEmpty()) {
         QFileInfo fileInfo(lastFileName);
         if (fileInfo.exists() && fileInfo.isReadable() && fileInfo.size() > 0) {
@@ -397,22 +448,6 @@ void CacheManager::loadCacheSettings()
     }
 }
 
-void CacheManager::saveCacheSettings()
-{
-    QMutexLocker locker(&mutex_);
-    
-    if (status_.customCacheFile) {
-        return; // Don't save settings for custom cache files
-    }
-    
-    settings_.beginGroup("caching");
-    settings_.setValue("enabled", cachingEnabled_);
-    settings_.setValue("lastFileName", status_.cacheFileName);
-    settings_.setValue("lastDownloadSHA256", status_.cachedHash);
-    settings_.setValue("lastCacheFileHash", status_.cacheFileHash);
-    settings_.endGroup();
-    settings_.sync();
-}
 
 QString CacheManager::getDefaultCacheFilePath() const
 {
@@ -431,10 +466,11 @@ CacheVerificationWorker::CacheVerificationWorker(QObject *parent)
 {
 }
 
-void CacheVerificationWorker::verifyCacheFile(const QString& fileName, const QByteArray& expectedHash)
+void CacheVerificationWorker::verifyCacheFile(const QString& fileName, const QByteArray& expectedHash, quint64 generation)
 {
     bool isValid = false;
     QByteArray computedHash;
+    PlatformQuirks::InvokingUserFsScope asUser;
     
     if (!expectedHash.isEmpty() && !fileName.isEmpty()) {
         QFile cacheFile(fileName);
@@ -487,7 +523,7 @@ void CacheVerificationWorker::verifyCacheFile(const QString& fileName, const QBy
         }
     }
     
-    emit verificationComplete(isValid, fileName, expectedHash, computedHash);
+    emit verificationComplete(isValid, fileName, expectedHash, computedHash, generation);
 }
 
 void CacheVerificationWorker::checkDiskSpace()
@@ -508,6 +544,7 @@ void CacheVerificationWorker::checkDiskSpace()
 
 bool CacheVerificationWorker::ensureCacheDirectoryExists()
 {
+    PlatformQuirks::InvokingUserFsScope asUser;
     QString cacheDir = getCacheDirectory();
     
     if (cacheDir.isEmpty()) {
@@ -522,16 +559,16 @@ bool CacheVerificationWorker::ensureCacheDirectoryExists()
         }
     }
     
-    // Test write access
-    QString testFile = cacheDir + QDir::separator() + "test_write_access.tmp";
-    QFile test(testFile);
-    if (!test.open(QIODevice::WriteOnly)) {
+    // Test write access using QTemporaryFile which atomically creates a unique
+    // file with restrictive permissions, avoiding TOCTOU races and symlink attacks.
+    QTemporaryFile test(cacheDir + QDir::separator() + "write_test_XXXXXX");
+    test.setAutoRemove(true);
+    if (!test.open()) {
         qDebug() << "Cache directory not writable:" << cacheDir;
         return false;
     }
     test.write("test");
-    test.close();
-    QFile::remove(testFile);
+    // QTemporaryFile auto-removes on destruction
     
     return true;
 }

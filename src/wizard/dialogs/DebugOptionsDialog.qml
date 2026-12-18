@@ -3,6 +3,8 @@
  * Copyright (C) 2025 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -16,7 +18,6 @@ BaseDialog {
     // Height based on window size minus padding - content scrolls within
     height: parent ? Math.min(500, parent.height - Style.cardPadding * 2) : 500
     
-    // imageWriter is inherited from BaseDialog
     property var wizardContainer: null
     
     property bool initialized: false
@@ -30,13 +31,13 @@ BaseDialog {
     // Register focus groups when component is ready
     Component.onCompleted: {
         registerFocusGroup("header", function(){ 
-            if (popup.imageWriter && popup.imageWriter.isScreenReaderActive()) {
+            if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                 return [headerText, warningText]
             }
             return []
         }, 0)
-        registerFocusGroup("options", function(){ 
-            return [chkDirectIO.focusItem, chkAsyncIO.focusItem, chkPeriodicSync.focusItem, chkVerboseLogging.focusItem, chkIPv4Only.focusItem, chkSkipEndOfDevice.focusItem]
+        registerFocusGroup("options", function(){
+            return [chkDirectIO.focusItem, chkAsyncIO.focusItem, chkIgnoreDeviceLimits.focusItem, chkPeriodicSync.focusItem, chkVerboseLogging.focusItem, chkIPv4Only.focusItem, chkSkipEndOfDevice.focusItem, chkRpiboot.focusItem, browseGadgetButton, chkForceSecureBoot.focusItem, chkSignFastbootGadget.focusItem]
         }, 1)
         registerFocusGroup("buttons", function(){ 
             return [cancelButton, applyButton]
@@ -44,37 +45,27 @@ BaseDialog {
     }
 
     // Header
-    Text {
+    FocusableHeading {
         id: headerText
         text: qsTr("Debug Options")
-        font.pixelSize: Style.fontSizeLargeHeading
+        font.pointSize: Style.fontSizeLargeHeading
         font.family: Style.fontFamilyBold
         font.bold: true
         color: Style.formLabelColor
         Layout.fillWidth: true
         horizontalAlignment: Text.AlignHCenter
-        Accessible.role: Accessible.Heading
-        Accessible.name: text
-        Accessible.focusable: popup.imageWriter ? popup.imageWriter.isScreenReaderActive() : false
-        focusPolicy: (popup.imageWriter && popup.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-        activeFocusOnTab: popup.imageWriter ? popup.imageWriter.isScreenReaderActive() : false
     }
 
     // Warning text
-    Text {
+    FocusableText {
         id: warningText
         text: qsTr("⚠️ These options are for debugging and testing. Changing them may affect performance and data integrity.")
-        font.pixelSize: Style.fontSizeDescription
+        font.pointSize: Style.fontSizeDescription
         font.family: Style.fontFamily
         color: Style.formLabelErrorColor
         wrapMode: Text.WordWrap
         Layout.fillWidth: true
         horizontalAlignment: Text.AlignHCenter
-        Accessible.role: Accessible.StaticText
-        Accessible.name: text
-        Accessible.focusable: popup.imageWriter ? popup.imageWriter.isScreenReaderActive() : false
-        focusPolicy: (popup.imageWriter && popup.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-        activeFocusOnTab: popup.imageWriter ? popup.imageWriter.isScreenReaderActive() : false
     }
 
     // Scrollable options section
@@ -96,7 +87,7 @@ BaseDialog {
             // Section header for I/O options
             Text {
                 text: qsTr("I/O Options")
-                font.pixelSize: Style.fontSizeFormLabel
+                font.pointSize: Style.fontSizeFormLabel
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.textDescriptionColor
@@ -106,6 +97,7 @@ BaseDialog {
 
             ImOptionPill {
                 id: chkDirectIO
+                objectName: "debugDirectIO"
                 text: qsTr("Enable Direct I/O (F_NOCACHE / O_DIRECT)")
                 accessibleDescription: qsTr("Bypass the operating system page cache for writes. Slower but ensures data goes directly to device.")
                 Layout.fillWidth: true
@@ -116,6 +108,7 @@ BaseDialog {
 
             ImOptionPill {
                 id: chkAsyncIO
+                objectName: "debugAsyncIO"
                 text: qsTr("Enable Async I/O")
                 accessibleDescription: qsTr("Queue multiple writes to overlap device latency. Improves performance with Direct I/O enabled.")
                 Layout.fillWidth: true
@@ -133,13 +126,14 @@ BaseDialog {
                 
                 Text {
                     text: qsTr("Queue Depth:")
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamily
                     color: Style.formLabelColor
                 }
                 
                 Slider {
                     id: asyncQueueDepthSlider
+                    objectName: "debugQueueDepthSlider"
                     Layout.fillWidth: true
                     from: 1
                     to: 512  // Max supported by ring buffer - high values mainly benefit NVMe/USB4
@@ -168,8 +162,9 @@ BaseDialog {
                 }
                 
                 Text {
+                    textFormat: Text.PlainText
                     text: Math.round(asyncQueueDepthSlider.value)
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamilyBold
                     font.bold: true
                     color: Style.formLabelColor
@@ -180,17 +175,31 @@ BaseDialog {
             
             // Memory usage estimate
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 Layout.leftMargin: Style.spacingLarge
                 visible: chkAsyncIO.checked
                 text: qsTr("Buffer memory: ~%1-%2 MB (varies by system RAM)").arg(Math.round(asyncQueueDepthSlider.value * 1)).arg(Math.round(asyncQueueDepthSlider.value * 8))
-                font.pixelSize: Style.fontSizeSmall
+                font.pointSize: Style.fontSizeSmall
                 font.family: Style.fontFamily
                 color: Style.textDescriptionColor
             }
 
             ImOptionPill {
+                id: chkIgnoreDeviceLimits
+                objectName: "debugIgnoreDeviceLimits"
+                text: qsTr("Ignore Device I/O Limits")
+                accessibleDescription: qsTr("Ignore the device-reported queue depth and transfer size limits. Useful for USB-NVMe enclosures that under-report their capabilities.")
+                Layout.fillWidth: true
+                visible: chkAsyncIO.checked
+                Component.onCompleted: {
+                    focusItem.activeFocusOnTab = true
+                }
+            }
+
+            ImOptionPill {
                 id: chkPeriodicSync
+                objectName: "debugPeriodicSync"
                 text: qsTr("Enable Periodic Sync")
                 accessibleDescription: qsTr("Periodically flush data to disk during writes. Automatically disabled when Direct I/O is active.")
                 Layout.fillWidth: true
@@ -207,7 +216,7 @@ BaseDialog {
             // Section header for debugging options
             Text {
                 text: qsTr("Debugging")
-                font.pixelSize: Style.fontSizeFormLabel
+                font.pointSize: Style.fontSizeFormLabel
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.textDescriptionColor
@@ -216,6 +225,7 @@ BaseDialog {
 
             ImOptionPill {
                 id: chkVerboseLogging
+                objectName: "debugVerboseLogging"
                 text: qsTr("Verbose Performance Logging")
                 accessibleDescription: qsTr("Log detailed timing information for each write operation to help diagnose performance issues.")
                 Layout.fillWidth: true
@@ -232,7 +242,7 @@ BaseDialog {
             // Section header for network options
             Text {
                 text: qsTr("Network Options")
-                font.pixelSize: Style.fontSizeFormLabel
+                font.pointSize: Style.fontSizeFormLabel
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.textDescriptionColor
@@ -241,6 +251,7 @@ BaseDialog {
 
             ImOptionPill {
                 id: chkIPv4Only
+                objectName: "debugIPv4Only"
                 text: qsTr("Force IPv4-only Downloads")
                 accessibleDescription: qsTr("Only use IPv4 for downloads. Enable this if you experience connection issues due to broken IPv6 routing.")
                 Layout.fillWidth: true
@@ -257,7 +268,7 @@ BaseDialog {
             // Section header for workarounds
             Text {
                 text: qsTr("Workarounds")
-                font.pixelSize: Style.fontSizeFormLabel
+                font.pointSize: Style.fontSizeFormLabel
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.textDescriptionColor
@@ -266,6 +277,7 @@ BaseDialog {
 
             ImOptionPill {
                 id: chkSkipEndOfDevice
+                objectName: "debugSkipEndOfDevice"
                 text: qsTr("Counterfeit Card Mode (skip end-of-device checks)")
                 accessibleDescription: qsTr("Skip operations at the end of the storage device. Enable this for counterfeit SD cards that report a fake larger capacity. The image must be smaller than the card's real capacity.")
                 Layout.fillWidth: true
@@ -280,7 +292,163 @@ BaseDialog {
                 Layout.leftMargin: Style.spacingLarge
                 visible: chkSkipEndOfDevice.checked
                 text: qsTr("⚠️ Only enable this if your SD card reports a larger capacity than it actually has. Make sure your image is smaller than the card's real capacity!")
-                font.pixelSize: Style.fontSizeSmall
+                font.pointSize: Style.fontSizeSmall
+                font.family: Style.fontFamily
+                color: Style.formLabelErrorColor
+                wrapMode: Text.WordWrap
+            }
+
+            // Spacer
+            Item {
+                Layout.preferredHeight: Style.spacingMedium
+            }
+
+            // Section header for advanced features
+            Text {
+                text: qsTr("Advanced Features")
+                font.pointSize: Style.fontSizeFormLabel
+                font.family: Style.fontFamilyBold
+                font.bold: true
+                color: Style.textDescriptionColor
+                Layout.fillWidth: true
+            }
+
+            ImOptionPill {
+                id: chkRpiboot
+                objectName: "debugRpiboot"
+                text: qsTr("Enable Rpiboot/Fastboot Support")
+                accessibleDescription: qsTr("Scan for Raspberry Pi devices in USB boot mode (rpiboot). Requires libusb.")
+                Layout.fillWidth: true
+                Component.onCompleted: {
+                    focusItem.activeFocusOnTab = true
+                }
+            }
+
+            // Custom fastboot gadget file picker (only visible when rpiboot enabled)
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: Style.spacingLarge
+                visible: chkRpiboot.checked
+                spacing: Style.spacingSmall
+
+                Text {
+                    text: qsTr("Custom Fastboot Gadget:")
+                    font.pointSize: Style.fontSizeDescription
+                    font.family: Style.fontFamily
+                    color: Style.formLabelColor
+                    Layout.alignment: Qt.AlignVCenter
+                }
+
+                Text {
+                    id: gadgetPathText
+                    textFormat: Text.PlainText
+                    text: gadgetPathText.gadgetPath || qsTr("(default)")
+                    font.pointSize: Style.fontSizeDescription
+                    font.family: Style.fontFamily
+                    font.italic: !gadgetPathText.gadgetPath
+                    color: gadgetPathText.gadgetPath ? Style.formLabelColor : Style.textDescriptionColor
+                    Layout.fillWidth: true
+                    elide: Text.ElideMiddle
+                    Layout.alignment: Qt.AlignVCenter
+
+                    property string gadgetPath: ""
+                }
+
+                ImButton {
+                    id: browseGadgetButton
+                    objectName: "debugBrowseGadgetButton"
+                    text: qsTr("Browse...")
+                    accessibleDescription: qsTr("Select a local fastboot gadget boot.img file")
+                    Layout.minimumWidth: 80
+                    activeFocusOnTab: true
+                    onClicked: {
+                        gadgetFileDialog.open()
+                    }
+                }
+
+                ImButton {
+                    objectName: "debugClearGadgetButton"
+                    text: qsTr("Clear")
+                    accessibleDescription: qsTr("Revert to the default fastboot gadget from GitHub")
+                    Layout.minimumWidth: 60
+                    activeFocusOnTab: true
+                    visible: !!gadgetPathText.gadgetPath
+                    onClicked: {
+                        gadgetPathText.gadgetPath = ""
+                    }
+                }
+            }
+
+            ImFileDialog {
+                id: gadgetFileDialog
+                objectName: "debugGadgetFileDialog"
+                parent: popup.parent
+                dialogTitle: qsTr("Select Fastboot Gadget Image")
+                nameFilters: [qsTr("Boot images (*.img *.bin)"), qsTr("All files (*)")]
+                onAccepted: {
+                    // Shown as a path rather than a url. What reaches the
+                    // writer is a path either way -- setDebugCustomFastbootGadget()
+                    // converts one -- but the label reads back
+                    // gadgetPathText.gadgetPath directly, so without this it
+                    // showed "file:///home/..." until the dialog was closed
+                    // and reopened, and a plain path after. The same setting
+                    // rendered two ways depending on how recently it was
+                    // chosen.
+                    //
+                    // Through the dialog's own _toDisplayPath rather than a
+                    // string replace: taking seven characters off
+                    // "file:///C:/gadget.img" leaves "/C:/gadget.img", which is
+                    // not a path -- the label showed it and the writer could
+                    // not open it.
+                    gadgetPathText.gadgetPath =
+                        gadgetFileDialog._toDisplayPath(selectedFile)
+                }
+            }
+
+            // Spacer
+            Item {
+                Layout.preferredHeight: Style.spacingMedium
+            }
+
+            // Section header for secure boot
+            Text {
+                text: qsTr("Secure Boot")
+                font.pointSize: Style.fontSizeFormLabel
+                font.family: Style.fontFamilyBold
+                font.bold: true
+                color: Style.textDescriptionColor
+                Layout.fillWidth: true
+            }
+
+            ImOptionPill {
+                id: chkForceSecureBoot
+                objectName: "debugForceSecureBoot"
+                text: qsTr("Force Secure Boot Available")
+                accessibleDescription: qsTr("Show secure boot customisation regardless of OS capabilities. Equivalent to the --enable-secure-boot CLI flag.")
+                Layout.fillWidth: true
+                Component.onCompleted: {
+                    focusItem.activeFocusOnTab = true
+                }
+            }
+
+            ImOptionPill {
+                id: chkSignFastbootGadget
+                objectName: "debugSignFastbootGadget"
+                text: qsTr("CM5 re-provisioning mode (special-reprovision-device)")
+                accessibleDescription: qsTr("Match rpi-sb-provisioner's special-reprovision-device: run secure-boot recovery (re-sign recovery.bin from upstream, reuse cached pieeprom) then fastboot (sign bootfiles and gadget). Requires the RSA key in App Options. Only for Compute Modules whose secure-boot OTP is already fused.")
+                Layout.fillWidth: true
+                Component.onCompleted: {
+                    focusItem.activeFocusOnTab = true
+                }
+            }
+
+            // Warning when signing is enabled without an RSA key configured
+            Text {
+                Layout.fillWidth: true
+                Layout.leftMargin: Style.spacingLarge
+                visible: chkSignFastbootGadget.checked && !ImageWriterSingleton.getStringSetting("secureboot_rsa_key")
+                text: qsTr("⚠️ No Secure Boot RSA key configured. Set one in App Options → Secure Boot RSA Key, otherwise signing will be skipped.")
+                font.pointSize: Style.fontSizeSmall
                 font.family: Style.fontFamily
                 color: Style.formLabelErrorColor
                 wrapMode: Text.WordWrap
@@ -302,7 +470,7 @@ BaseDialog {
 
                     Text {
                         text: qsTr("Current Status")
-                        font.pixelSize: Style.fontSizeDescription
+                        font.pointSize: Style.fontSizeDescription
                         font.family: Style.fontFamilyBold
                         font.bold: true
                         color: Style.textDescriptionColor
@@ -310,6 +478,7 @@ BaseDialog {
 
                     Text {
                         id: statusText
+                        textFormat: Text.PlainText
                         text: {
                             var lines = [];
                             var depth = Math.round(asyncQueueDepthSlider.value);
@@ -318,6 +487,9 @@ BaseDialog {
                             lines.push("Periodic Sync: " + (chkPeriodicSync.checked ? "Enabled" : "Disabled"));
                             lines.push("IPv4-only: " + (chkIPv4Only.checked ? "Enabled" : "Disabled"));
                             lines.push("Counterfeit Card Mode: " + (chkSkipEndOfDevice.checked ? "Enabled" : "Disabled"));
+                            lines.push("Rpiboot/Fastboot: " + (chkRpiboot.checked ? "Enabled" : "Disabled"));
+                            if (chkRpiboot.checked && gadgetPathText.gadgetPath)
+                                lines.push("Custom Gadget: " + gadgetPathText.gadgetPath);
                             if (chkDirectIO.checked && chkAsyncIO.checked) {
                                 lines.push("✓ Optimal: Direct I/O + Async I/O for best performance");
                             } else if (chkDirectIO.checked) {
@@ -334,7 +506,7 @@ BaseDialog {
                             }
                             return lines.join("\n");
                         }
-                        font.pixelSize: Style.fontSizeSmall
+                        font.pointSize: Style.fontSizeSmall
                         font.family: Style.fontFamily
                         color: Style.formLabelColor
                         wrapMode: Text.WordWrap
@@ -363,6 +535,7 @@ BaseDialog {
 
             ImButton {
                 id: cancelButton
+                objectName: "debugCancelButton"
                 text: CommonStrings.cancel
                 accessibleDescription: qsTr("Close the debug options dialog without saving any changes")
                 Layout.minimumWidth: Style.buttonWidthMinimum
@@ -374,6 +547,7 @@ BaseDialog {
 
             ImButtonRed {
                 id: applyButton
+                objectName: "debugApplyButton"
                 text: qsTr("Apply")
                 accessibleDescription: qsTr("Apply the selected debug options")
                 Layout.minimumWidth: Style.buttonWidthMinimum
@@ -391,13 +565,18 @@ BaseDialog {
             isInitializing = true;
             
             // Load current settings from ImageWriter
-            chkDirectIO.checked = imageWriter.getDebugDirectIO();
-            chkAsyncIO.checked = imageWriter.getDebugAsyncIO();
-            asyncQueueDepthSlider.value = imageWriter.getDebugAsyncQueueDepth();
-            chkPeriodicSync.checked = imageWriter.getDebugPeriodicSync();
-            chkVerboseLogging.checked = imageWriter.getDebugVerboseLogging();
-            chkIPv4Only.checked = imageWriter.getDebugIPv4Only();
-            chkSkipEndOfDevice.checked = imageWriter.getDebugSkipEndOfDevice();
+            chkDirectIO.checked = ImageWriterSingleton.getDebugDirectIO();
+            chkAsyncIO.checked = ImageWriterSingleton.getDebugAsyncIO();
+            asyncQueueDepthSlider.value = ImageWriterSingleton.getDebugAsyncQueueDepth();
+            chkPeriodicSync.checked = ImageWriterSingleton.getDebugPeriodicSync();
+            chkVerboseLogging.checked = ImageWriterSingleton.getDebugVerboseLogging();
+            chkIPv4Only.checked = ImageWriterSingleton.getDebugIPv4Only();
+            chkIgnoreDeviceLimits.checked = ImageWriterSingleton.getDebugIgnoreDeviceLimits();
+            chkSkipEndOfDevice.checked = ImageWriterSingleton.getDebugSkipEndOfDevice();
+            chkRpiboot.checked = ImageWriterSingleton.getDebugRpiboot();
+            gadgetPathText.gadgetPath = ImageWriterSingleton.getDebugCustomFastbootGadget();
+            chkForceSecureBoot.checked = ImageWriterSingleton.getDebugForceSecureBoot();
+            chkSignFastbootGadget.checked = ImageWriterSingleton.getDebugSignFastbootGadget();
 
             initialized = true;
             isInitializing = false;
@@ -406,21 +585,29 @@ BaseDialog {
 
     function applySettings() {
         // Apply settings to ImageWriter
-        imageWriter.setDebugDirectIO(chkDirectIO.checked);
-        imageWriter.setDebugAsyncIO(chkAsyncIO.checked);
-        imageWriter.setDebugAsyncQueueDepth(Math.round(asyncQueueDepthSlider.value));
-        imageWriter.setDebugPeriodicSync(chkPeriodicSync.checked);
-        imageWriter.setDebugVerboseLogging(chkVerboseLogging.checked);
-        imageWriter.setDebugIPv4Only(chkIPv4Only.checked);
-        imageWriter.setDebugSkipEndOfDevice(chkSkipEndOfDevice.checked);
-        
-        console.log("Debug options applied: DirectIO=" + chkDirectIO.checked + 
+        ImageWriterSingleton.setDebugDirectIO(chkDirectIO.checked);
+        ImageWriterSingleton.setDebugAsyncIO(chkAsyncIO.checked);
+        ImageWriterSingleton.setDebugAsyncQueueDepth(Math.round(asyncQueueDepthSlider.value));
+        ImageWriterSingleton.setDebugPeriodicSync(chkPeriodicSync.checked);
+        ImageWriterSingleton.setDebugVerboseLogging(chkVerboseLogging.checked);
+        ImageWriterSingleton.setDebugIPv4Only(chkIPv4Only.checked);
+        ImageWriterSingleton.setDebugIgnoreDeviceLimits(chkIgnoreDeviceLimits.checked);
+        ImageWriterSingleton.setDebugSkipEndOfDevice(chkSkipEndOfDevice.checked);
+        ImageWriterSingleton.setDebugRpiboot(chkRpiboot.checked);
+        ImageWriterSingleton.setDebugCustomFastbootGadget(gadgetPathText.gadgetPath || "");
+        ImageWriterSingleton.setDebugForceSecureBoot(chkForceSecureBoot.checked);
+        ImageWriterSingleton.setDebugSignFastbootGadget(chkSignFastbootGadget.checked);
+
+        console.log("Debug options applied: DirectIO=" + chkDirectIO.checked +
                     ", AsyncIO=" + chkAsyncIO.checked +
                     ", AsyncQueueDepth=" + Math.round(asyncQueueDepthSlider.value) +
                     ", PeriodicSync=" + chkPeriodicSync.checked +
                     ", VerboseLogging=" + chkVerboseLogging.checked +
                     ", IPv4Only=" + chkIPv4Only.checked +
-                    ", SkipEndOfDevice=" + chkSkipEndOfDevice.checked);
+                    ", SkipEndOfDevice=" + chkSkipEndOfDevice.checked +
+                    ", Rpiboot=" + chkRpiboot.checked +
+                    ", ForceSecureBoot=" + chkForceSecureBoot.checked +
+                    ", SignFastbootGadget=" + chkSignFastbootGadget.checked);
     }
 
     onOpened: {

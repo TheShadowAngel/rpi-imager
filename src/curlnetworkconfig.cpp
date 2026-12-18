@@ -4,10 +4,19 @@
  */
 
 #include "curlnetworkconfig.h"
+#include "imager_version.h"
 #include "config.h"
 #include "platformquirks.h"
 #include <QMutexLocker>
 #include <QDebug>
+#if __has_include(<QNetworkProxy>)
+#define HAS_QT_NETWORK_PROXY
+#include <QNetworkProxy>
+#include <QNetworkProxyFactory>
+#include <QNetworkProxyQuery>
+// Needs QNetworkProxy, so it follows the same guard.
+#include "proxy_url.h"
+#endif
 
 // Static member initialization
 std::atomic<bool> CurlNetworkConfig::_curlInitialized{false};
@@ -91,6 +100,30 @@ void CurlNetworkConfig::setUserAgent(const QByteArray &ua)
     _userAgent = ua;
 }
 
+void CurlNetworkConfig::detectSystemProxy(const QUrl &url)
+{
+#ifdef HAS_QT_NETWORK_PROXY
+    QMutexLocker locker(&_mutex);
+    if (_proxyDetected || !_proxy.isEmpty()) {
+        return;  // Already have a proxy configured (either detected or user-set)
+    }
+    _proxyDetected = true;  // Only attempt detection once
+
+    QNetworkProxyQuery npq{url};
+    QList<QNetworkProxy> proxyList = QNetworkProxyFactory::systemProxyForQuery(npq);
+    if (!proxyList.isEmpty()) {
+        const QNetworkProxy proxy = proxyList.first();
+        const QByteArray proxyUrl = rpi_imager::proxyUrlFor(proxy);
+        if (!proxyUrl.isEmpty()) {
+            _proxy = proxyUrl;
+            qDebug() << "System proxy detected:" << proxy.hostName() << ":" << proxy.port();
+        }
+    }
+#else
+    Q_UNUSED(url)
+#endif
+}
+
 void CurlNetworkConfig::applyCurlSettings(CURL *curl, FetchProfile profile, char *errorBuffer) const
 {
     if (!curl) return;
@@ -161,6 +194,13 @@ void CurlNetworkConfig::applyCurlSettings(CURL *curl, FetchProfile profile, char
             curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 10L);
             curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 10L);
             curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);          // Total timeout 30s
+            // The name says the answer is thrown away, and for telemetry it
+            // is -- but the Connect registrar uses this profile and keeps
+            // every byte of it, so the same limit the SmallFile profile
+            // carries belongs here. It holds on a chunked response as well
+            // as a declared one: curl counts what has arrived, so a server
+            // that sends no Content-Length is stopped at the same figure.
+            curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(10 * 1024 * 1024));
             break;
     }
     

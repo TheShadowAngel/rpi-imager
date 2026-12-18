@@ -3,6 +3,8 @@
  * Copyright (C) 2025 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -15,12 +17,15 @@ import RpiImager
 Dialog {
     id: root
     
-    // imageWriter property - child dialogs will provide the actual value
     // We declare it here so bindings work, but children override it
-    property var imageWriter
     
     // Standard dialog properties
     modal: true
+
+    // Dismiss only via Escape or the dialog's own buttons. The Popup default also
+    // closes on a press outside, so the click that re-activates a buried window
+    // would silently discard the message (#1693).
+    closePolicy: Popup.CloseOnEscape
     
     // Reset Dialog's built-in padding - we use our own margins in contentLayout
     padding: 0
@@ -56,7 +61,7 @@ Dialog {
         color: Qt.rgba(0, 0, 0, 0.3)
         Behavior on opacity {
             NumberAnimation {
-                duration: 150
+                duration: PlatformHelper.prefersReducedMotion ? 0 : 150
             }
         }
     }
@@ -67,7 +72,7 @@ Dialog {
     // Set the dialog background directly
     background: Rectangle {
         color: Style.titleBackgroundColor
-        radius: (root.imageWriter && root.imageWriter.isEmbeddedMode()) ? Style.sectionBorderRadiusEmbedded : Style.sectionBorderRadius
+        radius: Style.cornerRadius(Style.sectionBorderRadius)
         border.color: Style.popupBorderColor
         border.width: Style.sectionBorderWidth
         antialiasing: true  // Smooth edges at non-integer scale factors
@@ -94,22 +99,36 @@ Dialog {
         property var _focusGroups: []
         property var _focusableItems: []
         property var initialFocusItem: null
-        
+
+        // Coalesce bursts of focus-order rebuilds (e.g. the registerFocusGroup calls
+        // during construction) into one. Use for fire-and-forget triggers; call
+        // rebuildFocusOrder() directly where the result is read synchronously.
+        property bool _focusRebuildPending: false
+        function requestFocusRebuild() {
+            if (_focusRebuildPending) return
+            _focusRebuildPending = true
+            Qt.callLater(_flushFocusRebuild)
+        }
+        function _flushFocusRebuild() {
+            if (_focusRebuildPending) rebuildFocusOrder()
+        }
+
         function registerFocusGroup(name, getItemsFn, order) {
             if (order === undefined) order = 0
             // Replace if exists
             for (var i = 0; i < _focusGroups.length; i++) {
                 if (_focusGroups[i].name === name) {
                     _focusGroups[i] = { name: name, getItemsFn: getItemsFn, order: order, enabled: true }
-                    rebuildFocusOrder()
+                    requestFocusRebuild()
                     return
                 }
             }
             _focusGroups.push({ name: name, getItemsFn: getItemsFn, order: order, enabled: true })
-            rebuildFocusOrder()
+            requestFocusRebuild()
         }
         
         function rebuildFocusOrder() {
+            _focusRebuildPending = false   // a synchronous rebuild supersedes any pending debounced one
             // Compose enabled groups by order
             _focusGroups.sort(function(a,b){ return a.order - b.order })
             var items = []
@@ -143,9 +162,16 @@ Dialog {
                 }
             }
 
-            // Set initial focus item to first focusable item (respecting focus group order)
-            var firstField = _focusableItems.length > 0 ? _focusableItems[0] : null
-            if (!initialFocusItem) initialFocusItem = firstField
+            // Keep the landing point in step with the ring. Seeding it only
+            // once leaves a dialog whose first control is conditional --
+            // shown for one target and not another, revealed after a
+            // countdown, replaced once a key is saved -- pointing at an item
+            // that is no longer in the ring. focusInitialItem() then calls
+            // forceActiveFocus() on it and Qt grants focus to an invisible
+            // item: no focus ring anywhere on screen, and Tab starting from
+            // somewhere that is not in the order.
+            if (!initialFocusItem || _focusableItems.indexOf(initialFocusItem) === -1)
+                initialFocusItem = firstField
         }
         
         // Main content layout
@@ -155,8 +181,6 @@ Dialog {
             anchors.margins: Style.cardPadding
             spacing: Style.spacingMedium
             
-            // Make imageWriter available to all children via parent lookup
-            property var imageWriter: root.imageWriter
         }
     }
     
@@ -168,21 +192,39 @@ Dialog {
     function rebuildFocusOrder() {
         dialogFocusScope.rebuildFocusOrder()
     }
-    
+
+    // Debounced rebuild for fire-and-forget triggers (see dialogFocusScope).
+    function requestFocusRebuild() {
+        dialogFocusScope.requestFocusRebuild()
+    }
+
+    // Rebuild the Tab order when the screen reader is toggled at runtime.
+    Connections {
+        target: ImageWriterSingleton
+        function onScreenReaderActiveChanged() { root.requestFocusRebuild() }
+    }
+
     // Default escape handler - child dialogs can override
     function escapePressed() {
         root.close()
     }
-    
-    onOpened: {
-        // Now that dialog is visible, rebuild focus order
-        dialogFocusScope.rebuildFocusOrder()
-        
+
+    // Move active focus to the dialog's first focusable item. Child dialogs whose
+    // focusable content appears asynchronously (e.g. buttons revealed only after a
+    // countdown) should call this after rebuildFocusOrder() so the keyboard has a
+    // landing point - KeyNavigation.tab only works once something holds focus.
+    function focusInitialItem() {
         // Ensure the FocusScope gets focus first
         dialogFocusScope.forceActiveFocus()
         // Then focus the initial item
         if (dialogFocusScope.initialFocusItem) {
             dialogFocusScope.initialFocusItem.forceActiveFocus()
         }
+    }
+
+    onOpened: {
+        // Now that dialog is visible, rebuild focus order
+        dialogFocusScope.rebuildFocusOrder()
+        focusInitialItem()
     }
 }

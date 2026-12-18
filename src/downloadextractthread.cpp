@@ -4,11 +4,12 @@
  */
 
 #include "downloadextractthread.h"
+#include "block_batcher.h"
 #include "config.h"
 #include "platformquirks.h"
 #include "systemmemorymanager.h"
-#include "dependencies/drivelist/src/drivelist.hpp"
-#include "dependencies/mountutils/src/mountutils.hpp"
+#include "timeout_utils.h"
+#include "drivelist/drivelist.h"
 #include <iostream>
 #include <archive.h>
 #include <archive_entry.h>
@@ -27,6 +28,13 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#endif
+
+#ifdef Q_OS_LINUX
+#include <sys/ioctl.h>
+#include <linux/fs.h>   // BLKRRPART
+#include <cerrno>
+#include <QFile>
 #endif
 
 using namespace std;
@@ -55,8 +63,10 @@ protected:
     DownloadExtractThread *_de;
 };
 
-DownloadExtractThread::DownloadExtractThread(const QByteArray &url, const QByteArray &localfilename, const QByteArray &expectedHash, QObject *parent)
+DownloadExtractThread::DownloadExtractThread(const QByteArray &url, const QByteArray &localfilename, const QByteArray &expectedHash, QObject *parent,
+                                             uint32_t stallTimeoutMs)
     : DownloadThread(url, localfilename, expectedHash, parent), 
+      _stallTimeoutMs(stallTimeoutMs),
       _writeBufferSize(SystemMemoryManager::instance().getOptimalWriteBufferSize()), 
       _currentReadSlot(nullptr),
       _currentWriteSlot(nullptr),
@@ -81,7 +91,24 @@ DownloadExtractThread::DownloadExtractThread(const QByteArray &url, const QByteA
     // Get optimal buffer slot sizes (hints based on total system memory)
     size_t inputBufferSizeHint = SystemMemoryManager::instance().getOptimalInputBufferSize();
     size_t writeBufferSizeHint = _writeBufferSize;  // Already set from getOptimalWriteBufferSize()
-    
+
+    // Cap write buffer to the device's maximum single-request I/O size.
+    // This prevents the OS from splitting each write into many sub-requests,
+    // which amplifies queue pressure on devices with low queue depth. See #1592.
+    {
+        auto limits = rpi_imager::FileOperations::QueryDeviceIOLimits(_filename.toStdString());
+        const size_t capped = rpi_imager::CapWriteBufferToDevice(
+            writeBufferSizeHint, limits.max_transfer_bytes, pageSize);
+        if (capped != writeBufferSizeHint)
+        {
+            qDebug() << "Capping write buffer from" << writeBufferSizeHint
+                     << "to" << capped << "bytes"
+                     << "(device max transfer:" << limits.max_transfer_bytes << ")";
+            writeBufferSizeHint = capped;
+            _writeBufferSize = capped;
+        }
+    }
+
     // Use COORDINATED ring buffer allocation to prevent memory exhaustion
     // This ensures both ring buffers together fit within 30% of available memory.
     // Buffer sizes may be scaled down on low-memory systems while maintaining
@@ -98,12 +125,20 @@ DownloadExtractThread::DownloadExtractThread(const QByteArray &url, const QByteA
         qDebug() << "Write buffer size adjusted:" << _writeBufferSize << "->" << actualWriteSize;
         _writeBufferSize = actualWriteSize;
     }
+    _writeSlots = writeSlots;
     
-    // Create zero-copy ring buffer for curl -> libarchive data transfer (compressed data)
-    _ringBuffer = std::make_unique<RingBuffer>(inputSlots, actualInputSize, pageSize);
-    
-    // Create ring buffer for decompress -> write path (decompressed data)
-    _writeRingBuffer = std::make_unique<RingBuffer>(writeSlots, actualWriteSize, pageSize);
+    // Create ring buffer for curl -> libarchive data transfer (compressed data).
+    // Always heap-backed: compressed data does not go to the device.
+    _ringBuffer = std::make_unique<RingBuffer>(inputSlots, actualInputSize, pageSize, _stallTimeoutMs);
+
+    // Create ring buffer for decompress -> write path (decompressed data).
+    // Offer the backend a chance to supply device-writable slot memory for a
+    // zero-copy write path; nullptr (the default) falls back to heap. The
+    // device is not open yet here, so a backend that needs an open session
+    // returns nullptr now and the ring is rebuilt in _onDevicePrepared().
+    auto writeProvider = _file ? _file->CreateWriteBufferProvider() : nullptr;
+    _writeRingBuffer = std::make_shared<RingBuffer>(writeSlots, actualWriteSize,
+                                                    pageSize, _stallTimeoutMs, writeProvider);
     
     qDebug() << "Using buffer size:" << _writeBufferSize << "bytes with page size:" << pageSize << "bytes";
     qDebug() << "Input ring buffer:" << inputSlots << "slots of" << actualInputSize << "bytes";
@@ -131,6 +166,63 @@ DownloadExtractThread::~DownloadExtractThread()
     // Ring buffer destructors handle memory cleanup
     _writeRingBuffer.reset();
     _ringBuffer.reset();
+}
+
+void DownloadExtractThread::_onDevicePrepared()
+{
+    // This runs after _openAndPrepareDevice() but before any ring buffer
+    // access, so it's safe to reallocate the write ring here.
+    size_t pageSize = SystemMemoryManager::instance().getSystemPageSize();
+
+    // If the user asked to ignore device limits and the write buffer was capped
+    // below the RAM-based optimum, reallocate the ring buffers at full size.
+    if (_debugIgnoreDeviceLimits)
+    {
+        size_t optimalWriteSize = SystemMemoryManager::instance().getOptimalWriteBufferSize();
+        if (_writeBufferSize < optimalWriteSize)
+        {
+            qDebug() << "Ignoring device I/O limits: reallocating ring buffers"
+                     << "(write buffer" << _writeBufferSize << "->" << optimalWriteSize << ")";
+
+            size_t inputBufferSizeHint = SystemMemoryManager::instance().getOptimalInputBufferSize();
+            size_t writeBufferSizeHint = optimalWriteSize;
+
+            size_t inputSlots, writeSlots;
+            size_t actualInputSize, actualWriteSize;
+            size_t totalMemory = SystemMemoryManager::instance().getCoordinatedRingBufferConfig(
+                inputBufferSizeHint, writeBufferSizeHint,
+                inputSlots, writeSlots,
+                actualInputSize, actualWriteSize);
+
+            _writeBufferSize = actualWriteSize;
+            _writeSlots = writeSlots;
+            _ringBuffer = std::make_unique<RingBuffer>(inputSlots, actualInputSize, pageSize, _stallTimeoutMs);
+            _writeRingBuffer = std::make_shared<RingBuffer>(writeSlots, actualWriteSize, pageSize, _stallTimeoutMs);
+
+            qDebug() << "Reallocated ring buffers:"
+                     << "input" << inputSlots << "x" << actualInputSize
+                     << "write" << writeSlots << "x" << actualWriteSize
+                     << "total" << (totalMemory / (1024 * 1024)) << "MB";
+        }
+    }
+
+    // Now that the device is open, give the backend a chance to back the write
+    // ring with device-writable (zero-copy) slot memory. A null provider (the
+    // default, non-macOS, or helper unavailable) leaves the existing heap ring
+    // in place; the provider itself also falls back to heap if the shared ring
+    // can't be mapped (e.g. geometry exceeds the helper's bulk-buffer cap).
+    if (_file)
+    {
+        auto writeProvider = _file->CreateWriteBufferProvider();
+        if (writeProvider)
+        {
+            _writeRingBuffer = std::make_shared<RingBuffer>(
+                _writeSlots, _writeBufferSize, pageSize, _stallTimeoutMs, writeProvider);
+            qDebug() << "Write ring backing:"
+                     << (_writeRingBuffer->isZeroCopy() ? "zero-copy (helper shared ring)"
+                                                        : "heap (provider fallback)");
+        }
+    }
 }
 
 void DownloadExtractThread::_emitProgressUpdate()
@@ -254,8 +346,19 @@ void DownloadExtractThread::_onDownloadSuccess()
     
     // Wait for extraction thread to finish processing all data
     _extractThread->wait();
-    
-    // Extraction thread already called _writeComplete(), so just emit success to signal thread completion
+
+    // The download half succeeded, but the extraction thread may have aborted
+    // while draining the ring buffer (or the write was cancelled). Emitting
+    // success() unconditionally here would override an already-reported error
+    // and bounce the UI to the "write complete" screen. (#1603)
+    if (_extractFailed || _cancelled) {
+        qDebug() << "Extraction did not complete successfully; suppressing success signal";
+        return;
+    }
+
+    // Extraction thread already called _writeComplete() (image mode) or
+    // performed the eject itself (multi-file mode), so just emit success to
+    // signal thread completion.
     emit success();
 }
 
@@ -279,16 +382,21 @@ void DownloadExtractThread::cancelDownload()
 }
 
 // Raise exception on libarchive errors
+//
+// The line is drawn where libarchive draws it. ARCHIVE_WARN and
+// ARCHIVE_RETRY mean the operation got there in the end and the caller may
+// carry on; ARCHIVE_FAILED means this operation did not happen; ARCHIVE_FATAL
+// means the archive is finished with.
 static inline void _checkResult(int r, struct archive *a)
 {
-    if (r == ARCHIVE_FATAL)
+    if (r <= ARCHIVE_FAILED)
     {
-        // Fatal
-        throw runtime_error(archive_error_string(a));
+        const char *why = archive_error_string(a);
+        throw runtime_error(why ? why : "libarchive operation failed");
     }
     if (r < ARCHIVE_OK)
     {
-        // Non-fatal (e.g., WARN, RETRY): log but do not abort
+        // WARN or RETRY: worth knowing about, not worth abandoning the write.
         qDebug() << archive_error_string(a);
     }
 }
@@ -317,7 +425,29 @@ void DownloadExtractThread::extractImageRun()
     {
         r = archive_read_next_header(a, &entry);
         _checkResult(r, a);
-        
+
+        // Walk past entries that are known to hold nothing, to reach the one
+        // that holds the image.
+        //
+        // An archive built by zipping a folder -- which is how a folder
+        // normally gets zipped, from Finder, Explorer or the command line --
+        // begins with an entry for the folder itself, and a directory entry
+        // has no contents. Reading straight from the first entry therefore
+        // read nothing, and the write finished reporting success having put
+        // not one byte on the card.
+        while (r == ARCHIVE_OK && archive_entry_size_is_set(entry)
+               && archive_entry_size(entry) == 0)
+        {
+            r = archive_read_next_header(a, &entry);
+            _checkResult(r, a);
+        }
+
+        // Nothing in the archive holds anything. Writing an empty card and
+        // calling it a success is the one outcome the user cannot recover
+        // from, because nothing tells them to try again.
+        if (r != ARCHIVE_OK)
+            throw runtime_error(tr("This archive does not contain an image to write.").toStdString());
+
         // Log the compression filter(s) being used for diagnostics
         _logCompressionFilters(a);
         
@@ -335,8 +465,10 @@ void DownloadExtractThread::extractImageRun()
             while (!slot && !_cancelled && !_writeRingBuffer->isCancelled() && !_writeRingBuffer->isStallTimeoutExceeded()) {
                 // CRITICAL: Poll for async I/O completions while waiting for ring buffer slots!
                 // Without this, we deadlock: slots are freed by async write callbacks,
-                // but callbacks only fire when we poll IOCP. If we're blocked here not
-                // polling, completions pile up and slots never get freed.
+                // but callbacks only fire when we poll IOCP or reap io_uring. If we're
+                // blocked here not polling, completions pile up and slots never get freed.
+                // On Linux this works only because this thread is the one submitting the
+                // writes -- io_uring's single completion consumer (see #1731).
                 if (_file && _file->IsAsyncIOSupported()) {
                     _file->PollAsyncCompletions();
                 }
@@ -352,11 +484,11 @@ void DownloadExtractThread::extractImageRun()
                     // Emit a ring buffer stall event
                     qint64 timestampMs = _sessionTimer.isValid() ? _sessionTimer.elapsed() : 0;
                     QString metadata = QString("buffer: write; type: stall_timeout; stall_type: %1").arg(RingBuffer::stallTypeToString(stallType));
-                    emit eventRingBufferStats(timestampMs, 30000, metadata);  // 30s stall timeout
+                    emit eventRingBufferStats(timestampMs, rpi_imager::TimeoutDefaults::kRingBufferStallTimeoutMs, metadata);
                     
                     // Convert stall type to user-facing message
                     QString errorMsg = tr("The write operation has stalled.\n\n"
-                                         "No data has been written for 30 seconds. "
+                                         "No data has been written for 90 seconds. "
                                          "This could be caused by:\n"
                                          "• Storage device disconnected or unresponsive\n"
                                          "• Device has failed or is faulty\n"
@@ -378,9 +510,28 @@ void DownloadExtractThread::extractImageRun()
                 // Release the slot we acquired but won't use
                 _writeRingBuffer->releaseReadSlot(slot);
                 
-                // Check if this is the expected "No progress is possible" error after download completion
-                if (size == ARCHIVE_FATAL && errorStr && strstr(errorStr, "No progress is possible")) {
-                    break;
+                // libarchive says "No progress is possible" when it wants
+                // more input and the callback has none left. For a download
+                // that has just finished, that is the tail of a race between
+                // the producer signalling completion and the last bytes
+                // being consumed, and treating it as the end of the stream
+                // is what stops every download failing at 100%.
+                if (size == ARCHIVE_FATAL && errorStr
+                    && strstr(errorStr, "No progress is possible")) {
+                    if (!inputWasCompleteBeforeExtracting())
+                        break;
+
+                    // Say what happened rather than passing libarchive's
+                    // words on. "Lzma library error: No progress is
+                    // possible" is true and tells the reader nothing they
+                    // can act on; what they need to know is that the file is
+                    // short, so they can fetch it again.
+                    throw runtime_error(
+                        tr("The image file is incomplete.\n\n"
+                           "It ended before the compressed data did, which "
+                           "usually means the download or the copy did not "
+                           "finish. Fetch the image again and retry.")
+                            .toStdString());
                 }
                 
                 throw runtime_error(errorStr);
@@ -390,13 +541,22 @@ void DownloadExtractThread::extractImageRun()
                 _writeRingBuffer->releaseReadSlot(slot);
                 break;
             }
-            if (size % 512 != 0)
+            // O_DIRECT refuses a write that is not a whole number of the
+            // device's blocks, and on a 4K-native drive 512 is not enough.
+            const size_t blockSize = _file ? _file->GetDeviceIOLimits().blockSizeOr512() : 512;
+            size_t slotPadding = 0;
+            if (size % blockSize != 0)
             {
-                size_t paddingBytes = 512-(size % 512);
-                qDebug() << "Image is NOT a valid disk image, as its length is not a multiple of the sector size of 512 bytes long";
+                size_t paddingBytes = blockSize - (size % blockSize);
+                if (paddingBytes > slot->capacity - static_cast<size_t>(size)) {
+                    _writeRingBuffer->releaseReadSlot(slot);
+                    throw runtime_error(tr("The write buffer is too small to pad the last block to the device's block size.").toStdString());
+                }
+                qDebug() << "Image length is not a multiple of the device's" << blockSize << "byte blocks";
                 qDebug() << "Last write() would be" << size << "bytes, but padding to" << size + paddingBytes << "bytes";
                 memset(slot->data + size, 0, paddingBytes);
                 size += paddingBytes;
+                slotPadding = paddingBytes;
             }
             
             // Track decompressed bytes
@@ -405,14 +565,17 @@ void DownloadExtractThread::extractImageRun()
             // Emit progress updates during extraction
             _emitProgressUpdate();
 
-            // Create a completion callback that releases the ring buffer slot
+            // Create a completion callback that releases the ring buffer slot.
             // This enables ZERO-COPY async I/O: the slot stays valid until the
             // async write truly completes, then is returned to the pool.
-            // Capture slot and buffer pointers by value for the callback.
-            RingBuffer* ringBuf = _writeRingBuffer.get();
+            // Capture a shared_ptr copy to extend the ring buffer's lifetime
+            // until all outstanding async callbacks have completed, preventing
+            // use-after-free if the owning thread resets _writeRingBuffer
+            // while callbacks are still pending.
+            std::shared_ptr<RingBuffer> ringBufRef = _writeRingBuffer;
             RingBuffer::Slot* slotToRelease = slot;
-            DownloadThread::WriteCompleteCallback releaseCallback = [ringBuf, slotToRelease]() {
-                ringBuf->releaseReadSlot(slotToRelease);
+            DownloadThread::WriteCompleteCallback releaseCallback = [ringBufRef, slotToRelease]() {
+                ringBufRef->releaseReadSlot(slotToRelease);
             };
             
             // IMPORTANT: Call _writeFile directly from extraction thread instead of via
@@ -424,7 +587,7 @@ void DownloadExtractThread::extractImageRun()
             // With async I/O, _writeFile returns quickly after queuing the I/O operation,
             // so running it synchronously in the extraction thread doesn't block progress.
             // The actual I/O happens asynchronously via io_uring/IOCP.
-            bool writeOk = _writeFile(slot->data, static_cast<size_t>(size), releaseCallback) > 0;
+            bool writeOk = _writeFile(slot->data, static_cast<size_t>(size), releaseCallback, slotPadding) > 0;
             if (!writeOk && !_cancelled) {
                 // Wait for pending async writes before cleanup
                 if (_file && _file->IsAsyncIOSupported()) {
@@ -449,6 +612,7 @@ void DownloadExtractThread::extractImageRun()
         if (!_cancelled)
         {
             // Fatal error
+            _extractFailed = true;
             DownloadThread::cancelDownload();
             
             // Use stall error message if set (from ring buffer stall), otherwise use exception message
@@ -498,8 +662,13 @@ inline bool isMountPoint(const QString &folder)
 {
     struct stat statFolder, statParent;
     QFileInfo fi(folder);
-    QByteArray folderAscii = folder.toLatin1();
-    QByteArray parentDir   = fi.dir().path().toLatin1();
+    // encodeName() rather than toLatin1(), for the same reason as in the
+    // archive size parser: these are filesystem paths, and a mount point
+    // under a username in any script outside Latin-1 becomes question marks.
+    // stat() then fails and a partition that did mount is reported as not
+    // mounted.
+    QByteArray folderAscii = QFile::encodeName(folder);
+    QByteArray parentDir   = QFile::encodeName(fi.dir().path());
 
     if ( ::stat(folderAscii.constData(), &statFolder) == -1
          || ::stat(parentDir.constData(), &statParent) == -1)
@@ -547,6 +716,50 @@ void DownloadExtractThread::extractMultiFileRun()
             fatpartition += "p1";
         else
             fatpartition += "1";
+
+        // The partition node for the freshly written table may not
+        // exist yet. The kernel re-reads the table when the last writer
+        // closes the whole-disk device, but the exclusive (O_EXCL) open used
+        // during formatting means that re-read can fail with EBUSY and only
+        // happen later — mounting immediately then dies with "special device
+        // does not exist". Wait for the node, and after a grace period ask
+        // the kernel for a re-read ourselves.
+        if (!QFile::exists(fatpartition))
+        {
+            QElapsedTimer nodeWait;
+            nodeWait.start();
+            bool rereadRequested = false;
+            while (!_cancelled && !QFile::exists(fatpartition) && nodeWait.elapsed() < 10000)
+            {
+                if (!rereadRequested && nodeWait.elapsed() >= 2000)
+                {
+                    rereadRequested = true;
+                    int fd = open(_filename.constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                    if (fd >= 0)
+                    {
+                        if (ioctl(fd, BLKRRPART) != 0)
+                            qDebug() << "BLKRRPART on" << _filename << "failed:" << strerror(errno);
+                        else
+                            qDebug() << "Requested partition table re-read on" << _filename;
+                        close(fd);
+                    }
+                    else
+                    {
+                        qDebug() << "Could not open" << _filename << "for partition re-read:" << strerror(errno);
+                    }
+                }
+                QThread::msleep(100);
+            }
+            qDebug() << "Waited" << nodeWait.elapsed() << "ms for partition node" << fatpartition
+                     << "- exists:" << QFile::exists(fatpartition);
+
+            // A cancel during that wait must not fall through to mount: the
+            // cancel path has already torn the write down, and _joinExtractThread()
+            // is blocked on this function returning.
+            if (_cancelled)
+                return;
+        }
+
         args << "-t" << "vfat" << fatpartition << folder;
 
         if (QProcess::execute("mount", args) != 0)
@@ -603,13 +816,74 @@ void DownloadExtractThread::extractMultiFileRun()
     
     // Configure decompression options for optimal performance
     _configureArchiveOptions(a);
-    
+
     archive_read_open(a, this, NULL, &DownloadExtractThread::_archive_read, &DownloadExtractThread::_archive_close);
+
+    // The rollback below has to run after this, not before: when extraction
+    // fails part-way the write handle still holds the entry it was filling,
+    // and Windows will not delete an open file. Safe to call twice, so the
+    // cleanup section can close handles the catch has already released.
+    auto closeArchives = [&a, &ext] {
+        if (ext)
+        {
+            if (archive_write_close(ext) != ARCHIVE_OK)
+                qDebug() << "Warning: Failed to properly close archive write handle";
+            archive_write_free(ext);
+            ext = nullptr;
+        }
+        if (a)
+        {
+            archive_read_free(a);
+            a = nullptr;
+        }
+    };
 
     try
     {
         // Log the compression filter(s) being used
         _logCompressionFilters(a);
+
+        // Coalesce libarchive's data blocks into large sequential writes.
+        //
+        // archive_write_data_block() issues one write per block libarchive hands
+        // us, and its per-call overhead dominates when the blocks are small. This
+        // is a known libarchive limitation, not a misuse of the API:
+        // https://github.com/libarchive/libarchive/issues/1835 reports the same
+        // copy loop running ~2x slower than writing to a file descriptor, and it
+        // is still open with no upstream fix. libarchive's own IO notes say large
+        // blocks are almost always better because it charges overhead per block.
+        //
+        // The alternative that issue suggests, archive_read_data_into_fd(), is not
+        // usable here: on Windows the file is already open after
+        // archive_write_header(), and libarchive exposes no way to reuse that
+        // handle. Writing the files ourselves would mean giving up
+        // archive_write_disk()'s SECURE_NOABSOLUTEPATHS / SECURE_NODOTDOT /
+        // SECURE_SYMLINKS / NO_OVERWRITE handling, which is not worth trading for
+        // throughput. So we keep archive_write_disk and simply hand it bigger
+        // blocks, which is what libarchive asks for.
+        //
+        // It matters most on removable media, which is mounted with write caching
+        // disabled by default (Windows "quick removal"; the kernel logs
+        // "Write cache: disabled"), so every small write is flushed individually.
+        //
+        // Measured on a SanDisk Ultra Flair: Windows Copy-Item moves 1 GiB to the
+        // same FAT32 volume in 207.7 s (5.17 MB/s), while extraction managed about
+        // 0.8 MB/s -- roughly 6.5x slower on identical hardware and filesystem.
+        //
+        // Buffer contiguous blocks and emit one write per buffer. Non-contiguous
+        // offsets (sparse files) flush first, so libarchive still sees the same
+        // offsets and keeps its sparse handling.
+        // The buffering rules live in BlockBatcher so they can be unit tested
+        // without a download or a device -- see test/block_batcher_test.cpp.
+        constexpr size_t kExtractWriteBufferSize = 8u * 1024 * 1024;
+        quint64 blockCount = 0;   // for the average-block-size diagnostic below
+        quint64 blockBytes = 0;
+
+        rpi_imager::BlockBatcher batcher(kExtractWriteBufferSize,
+            [ext](const void *data, size_t size, int64_t offset) {
+                return static_cast<int>(archive_write_data_block(ext, data, size, offset));
+            });
+
         while ( (r = archive_read_next_header(a, &entry)) != ARCHIVE_EOF)
         {
           _checkResult(r, a);
@@ -631,12 +905,29 @@ void DownloadExtractThread::extractMultiFileRun()
 
               while ( (r = archive_read_data_block(a, &buff, &size, &offset)) != ARCHIVE_EOF)
               {
+                  // A CRC mismatch arrives here as ARCHIVE_FAILED, which
+                  // _checkResult() now treats as terminal.
                   _checkResult(r, a);
-                  _checkResult(archive_write_data_block(ext, buff, size, offset), ext);
+
+                  ++blockCount;
+                  blockBytes += size;
+
+                  _checkResult(batcher.Add(buff, size, offset), ext);
+
                   _bytesWritten += size;
               }
+              // The entry's tail is still buffered; it must go out before
+              // archive_write_finish_entry() closes the file.
+              _checkResult(batcher.Flush(), ext);
           }
           _checkResult(archive_write_finish_entry(ext), ext);
+        }
+
+        // Record what libarchive handed us so batching can be assessed from logs.
+        if (blockCount > 0) {
+            qDebug() << "Extraction:" << blockCount << "data blocks,"
+                     << (blockBytes / blockCount) << "bytes average, batched into"
+                     << kExtractWriteBufferSize << "byte writes";
         }
 
         QByteArray computedHash = _inputHash.result().toHex();
@@ -666,6 +957,11 @@ void DownloadExtractThread::extractMultiFileRun()
             }
         }
 
+        // Announce the eject before success() so the done screen never claims
+        // the drive is safe to remove while the flush is still running; the
+        // eject itself runs in the cleanup section below, after this signal.
+        if (_ejectEnabled)
+            emit ejectStarted();
         emit success();
     }
     catch (exception &e)
@@ -675,7 +971,10 @@ void DownloadExtractThread::extractMultiFileRun()
             _asyncCacheWriter->cancel();
         }
 
+        closeArchives();
+
         qDebug() << "Deleting extracted files";
+        QStringList notRemoved;
         for (const auto& filename : filesExtracted)
         {
             QFileInfo fi(filename);
@@ -683,7 +982,10 @@ void DownloadExtractThread::extractMultiFileRun()
             if (!path.isEmpty() && path != "." && !dirExtracted.contains(path))
                 dirExtracted.append(path);
 
-            QFile::remove(filename);
+            // The entry names are relative, so this still depends on the
+            // working directory being the target; it is restored below.
+            if (!QFile::remove(filename) && QFile::exists(filename))
+                notRemoved.append(filename);
         }
         for (int idx = dirExtracted.count()-1; idx >= 0; idx--)
         {
@@ -691,10 +993,15 @@ void DownloadExtractThread::extractMultiFileRun()
             d.rmdir(dirExtracted[idx]);
         }
         qDebug() << filesExtracted << dirExtracted;
+        // A card left holding part of a failed write looks written and will
+        // not boot, so say which files survived rather than leaving it silent.
+        if (!notRemoved.isEmpty())
+            qDebug() << "Could not delete after a failed extraction:" << notRemoved;
 
         if (!_cancelled)
         {
             /* Fatal error */
+            _extractFailed = true;
             DownloadThread::cancelDownload();
             
             // Use stall error message if set (from ring buffer stall), otherwise use exception message
@@ -709,12 +1016,8 @@ void DownloadExtractThread::extractMultiFileRun()
     // Ensure proper cleanup sequence
     
     // 1. Close libarchive handles properly (this should flush any pending writes)
-    if (archive_write_close(ext) != ARCHIVE_OK) {
-        qDebug() << "Warning: Failed to properly close archive write handle";
-    }
-    archive_read_free(a);
-    archive_write_free(ext);
-    
+    closeArchives();
+
     // 2. Change back to original directory BEFORE sync to avoid holding references
     QDir::setCurrent(currentDir);
     
@@ -736,15 +1039,14 @@ void DownloadExtractThread::extractMultiFileRun()
     }
 #endif
 
-    // Give the filesystem a moment to settle after sync before ejecting
-    QThread::msleep(500);
-
+    // The eject is announced before success() and performed here afterwards,
+    // so the done screen appears immediately and shows a live "ejecting"
+    // status instead of the write screen freezing on "Finalising…". On macOS
+    // the unmount inside ejectDisk() is what flushes the freshly extracted
+    // files out of the page cache, which can take tens of seconds on a slow
+    // stick.
     if (_ejectEnabled)
-    {
-        // Use canonical device path for eject (e.g., /dev/disk on macOS, not rdisk)
-        QString ejectPath = PlatformQuirks::getEjectDevicePath(_filename);
-        eject_disk(ejectPath.toLocal8Bit().constData());
-    }
+        _performEject();
 }
 
 ssize_t DownloadExtractThread::_on_read(struct archive *, const void **buff)
@@ -780,11 +1082,11 @@ ssize_t DownloadExtractThread::_on_read(struct archive *, const void **buff)
         // Emit a ring buffer stall event
         qint64 timestampMs = _sessionTimer.isValid() ? _sessionTimer.elapsed() : 0;
         QString metadata = QString("buffer: input; type: stall_timeout; stall_type: %1").arg(RingBuffer::stallTypeToString(stallType));
-        emit eventRingBufferStats(timestampMs, 30000, metadata);  // 30s stall timeout
+        emit eventRingBufferStats(timestampMs, rpi_imager::TimeoutDefaults::kRingBufferStallTimeoutMs, metadata);
         
         // Set error message for user - this is a consumer stall (waiting for download data)
         _stallErrorMessage = tr("The download has stalled.\n\n"
-                               "No data received for 30 seconds. "
+                               "No data received for 90 seconds. "
                                "This could be caused by:\n"
                                "• Network connection lost or unstable\n"
                                "• Remote server became unresponsive\n"
@@ -919,7 +1221,7 @@ void DownloadExtractThread::_pushQueue(const char *data, size_t len)
             if (_ringBuffer->isCancelled() || _cancelled) {
                 return;
             }
-            // Poll for async I/O completions while waiting (prevents deadlock)
+            // Linux ignores this producer-thread poll; only the writing thread reaps io_uring.
             if (_file && _file->IsAsyncIOSupported()) {
                 _file->PollAsyncCompletions();
             }

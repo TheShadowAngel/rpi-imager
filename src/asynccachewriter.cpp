@@ -6,6 +6,7 @@
 #include "asynccachewriter.h"
 #include <QDebug>
 #include <QFileInfo>
+#include "userfiles.h"
 
 AsyncCacheWriter::AsyncCacheWriter(QObject *parent)
     : QThread(parent)
@@ -22,34 +23,34 @@ AsyncCacheWriter::AsyncCacheWriter(QObject *parent)
     _initializeQueueLimits();
 }
 
-void AsyncCacheWriter::_initializeQueueLimits()
+AsyncCacheWriter::QueueLimits AsyncCacheWriter::queueLimitsFor(qint64 totalMemMB)
 {
-    qint64 totalMemMB = SystemMemoryManager::instance().getTotalMemoryMB();
-    
     // Adaptive queue sizing based on system memory
     // Cache writing is less critical than main I/O, so we use conservative memory allocation
     if (totalMemMB < 1024) {
         // Very low memory (< 1GB): Minimal caching to preserve RAM
-        _maxQueueSize = 8;
-        _maxQueueMemory = 8 * 1024 * 1024;  // 8MB max
+        return { 8, 8 * 1024 * 1024 };
     } else if (totalMemMB < 2048) {
         // Low memory (1-2GB): Small cache buffer
-        _maxQueueSize = 16;
-        _maxQueueMemory = 16 * 1024 * 1024;  // 16MB max
+        return { 16, 16 * 1024 * 1024 };
     } else if (totalMemMB < 4096) {
         // Medium memory (2-4GB): Moderate cache buffer
-        _maxQueueSize = 24;
-        _maxQueueMemory = 32 * 1024 * 1024;  // 32MB max
+        return { 24, 32 * 1024 * 1024 };
     } else if (totalMemMB < 8192) {
         // High memory (4-8GB): Comfortable cache buffer
-        _maxQueueSize = 32;
-        _maxQueueMemory = 64 * 1024 * 1024;  // 64MB max
-    } else {
-        // Very high memory (> 8GB): Large cache buffer for best performance
-        _maxQueueSize = 48;
-        _maxQueueMemory = 128 * 1024 * 1024;  // 128MB max
+        return { 32, 64 * 1024 * 1024 };
     }
-    
+    // Very high memory (> 8GB): Large cache buffer for best performance
+    return { 48, 128 * 1024 * 1024 };
+}
+
+void AsyncCacheWriter::_initializeQueueLimits()
+{
+    const qint64 totalMemMB = SystemMemoryManager::instance().getTotalMemoryMB();
+    const QueueLimits limits = queueLimitsFor(totalMemMB);
+    _maxQueueSize = limits.maxChunks;
+    _maxQueueMemory = limits.maxBytes;
+
     qDebug() << "AsyncCacheWriter: Queue limits set to" << _maxQueueSize << "chunks,"
              << (_maxQueueMemory / (1024 * 1024)) << "MB for" << totalMemMB << "MB system";
 }
@@ -68,8 +69,13 @@ bool AsyncCacheWriter::open(const QString &filename, qint64 preallocateSize)
     
     _filename = filename;
     _file.setFileName(filename);
-    
-    if (!_file.open(QIODevice::WriteOnly)) {
+
+    // Elevated, the path is in the invoking user's home or wherever they chose.
+    const bool opened = [this] {
+        PlatformQuirks::InvokingUserFsScope asUser;
+        return PlatformQuirks::openFreshFile(_file);
+    }();
+    if (!opened) {
         qDebug() << "AsyncCacheWriter: Failed to open" << filename << "-" << _file.errorString();
         return false;
     }
@@ -183,7 +189,18 @@ void AsyncCacheWriter::finish()
     
     // Wait for thread to complete
     wait();
-    
+
+    // The preallocation is only a guess at the size. Where it succeeded and
+    // the stream came up short, what lies past the last write is reserved
+    // zeroes, and a cache file carrying them does not match the hash below.
+    if (!_hasError && _file.size() != _bytesWritten && !_file.resize(_bytesWritten)) {
+        qDebug() << "AsyncCacheWriter: Failed to trim to" << _bytesWritten
+                 << "bytes -" << _file.errorString();
+        _hasError = true;
+        emit error(tr("Cache write error: %1").arg(_file.errorString()));
+        cleanup();
+    }
+
     if (!_hasError) {
         // Flush and close the file
         _file.flush();

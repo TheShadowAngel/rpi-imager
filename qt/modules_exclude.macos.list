@@ -35,6 +35,9 @@ qtopcua
 qtscxml
 qtsensors
 qtwebsockets
-# Additional modules that pull in unwanted dependencies
-qtbase-sql
-
+qtcanvaspainter
+qtquickeffectmaker
+qtquicktimeline
+qtnetworkauth
+qttasktree
+qtopenapi

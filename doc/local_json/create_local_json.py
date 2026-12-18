@@ -17,13 +17,15 @@ CHUNK_SIZE = 1024 * 1024 # read files in 1MB chunks
 
 # Valid OS capabilities (see doc/json-schema/os-list-schema.json)
 VALID_OS_CAPABILITIES = {
-    "i2c":         "Enable I2C interface option",
-    "onewire":     "Enable 1-Wire interface option",
-    "rpi_connect": "Enable Raspberry Pi Connect setup",
-    "secure_boot": "Enable secure boot signing",
-    "serial":      "Enable serial interface option",
-    "spi":         "Enable SPI interface option",
-    "usb_otg":     "Enable USB Gadget mode option",
+    "i2c":               "Enable I2C interface option",
+    "onewire":           "Enable 1-Wire interface option",
+    "passwordless_sudo": "Enable passwordless sudo option in user setup",
+    "rpi_connect":       "Enable Raspberry Pi Connect setup",
+    "secure_boot":       "Enable secure boot signing",
+    "serial":            "Enable serial interface option",
+    "spi":               "Enable SPI interface option",
+    "usb_otg":           "Enable USB Gadget mode option",
+    "user_required":     "Require a username and password before writing",
 }
 
 # Valid device (hardware) capabilities
@@ -110,6 +112,8 @@ if __name__ == "__main__":
                         help="add OS capabilities to enable features in the customization wizard (see below)")
     parser.add_argument("--device-capabilities", nargs="+", metavar="CAP",
                         help="add device (hardware) capabilities to all devices (see below)")
+    parser.add_argument("--eula-url", metavar="URL",
+                        help="require every OS to have the plain-text licence at this https:// URL accepted before it is written")
 
     args = parser.parse_args()
 
@@ -124,6 +128,11 @@ if __name__ == "__main__":
         invalid_caps = set(args.device_capabilities) - VALID_DEVICE_CAPABILITIES.keys()
         if invalid_caps:
             fatal_error(f"Invalid device capabilities: {', '.join(sorted(invalid_caps))}. Valid capabilities are: {', '.join(VALID_DEVICE_CAPABILITIES.keys())}")
+
+    if args.eula_url:
+        eula_urlparts = urllib.parse.urlparse(args.eula_url)
+        if not eula_urlparts.netloc or eula_urlparts.scheme != "https":
+            fatal_error("Expected eula-url to be a https:// URL")
 
     repo_urlparts = urllib.parse.urlparse(args.repo)
     if not repo_urlparts.netloc or repo_urlparts.scheme not in ("http", "https"):
@@ -194,6 +203,14 @@ if __name__ == "__main__":
                             print(f"Found {display_filename} ({os_entry['name']})")
                         # point at our local file instead of the online URL
                         os_entry["url"] = pathlib.Path(abs_local_image_filename).as_uri()
+                        # Auto-detect bmap sidecar file (e.g., image.img.xz.bmap or image.img.bmap)
+                        for bmap_suffix in [abs_local_image_filename + ".bmap",
+                                            os.path.splitext(abs_local_image_filename)[0] + ".bmap"]:
+                            if os.path.exists(bmap_suffix):
+                                os_entry["bmap_url"] = pathlib.Path(bmap_suffix).as_uri()
+                                if args.dry_run:
+                                    print(f"  Found bmap sidecar: {bmap_suffix[abs_search_dir_len:]}")
+                                break
                         local_os_entries[name] = os_entry
                         if "devices" in os_entry:
                             for tag in os_entry["devices"]:
@@ -228,7 +245,11 @@ if __name__ == "__main__":
                     device["capabilities"] = sorted(merged_caps)
     # Sort the output OSes into the same order as the input OSes
     os_order = list(online_os_entries.keys())
-    local_data["os_list"] = sorted(local_os_entries.values(), key=lambda x: os_order.index(os.path.basename(x["url"])))
+    local_data["os_list"] = [
+        local_os_entries[name]
+        for name in os_order
+        if name in local_os_entries
+    ]
 
     # Add capabilities to OS entries if specified
     if args.capabilities:
@@ -237,6 +258,9 @@ if __name__ == "__main__":
             existing_caps = set(os_entry.get("capabilities", []))
             merged_caps = existing_caps | set(args.capabilities)
             os_entry["capabilities"] = sorted(merged_caps)
+    if args.eula_url:
+        for os_entry in local_data["os_list"]:
+            os_entry["eula_url"] = args.eula_url
     # And finally write the local JSON file
     if args.dry_run:
         print(f"Would write {num_images} image{'s' if num_images > 1 else ''} to {args.output_json}")

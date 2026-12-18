@@ -18,8 +18,27 @@ Item {
     readonly property var    allFilesList: [ allFilesLabel ]
     readonly property string allFilesString: allFilesLabel
 
+    // A name from a repository, or from a device's firmware, drawn where the
+    // format cannot be set -- an attached tool tip above all. Those elements
+    // default to Text.AutoText, which reads markup as rich text and fetches
+    // what an <img> in it names, so a product string could call home. Where a
+    // format can be set, it is set to PlainText instead of this.
+    function plainText(s) {
+        return String(s === undefined || s === null ? "" : s).replace(/</g, " ")
+    }
+
     function withAll(list)          { return list.concat([allFilesLabel]) }
     function toFilterString(list)   { return list.join(";;") }
+
+    // Compose a control's accessible name from its text, an optional description,
+    // and enabled state. Folded into the name because VoiceOver reads the name more
+    // reliably than separate description/state.
+    function controlAccessibleName(name, description, enabled) {
+        if (!enabled && description !== "") return name + ", " + description + " (disabled)"
+        if (!enabled)                       return name + " (disabled)"
+        if (description !== "")             return name + ", " + description
+        return name
+    }
 
     readonly property var imageExtensions: ["*.img","*.zip","*.iso","*.gz","*.xz","*.zst","*.wic"]
 

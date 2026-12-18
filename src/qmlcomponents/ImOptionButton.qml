@@ -3,6 +3,8 @@
  * Copyright (C) 2025 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Layouts
 import RpiImager
@@ -24,11 +26,24 @@ Item {
     property alias focusItem: optionButton
     // Expose the help link for tab navigation (when visible)
     property alias helpLinkItem: helpText
+
+    // Opening the help link, in one place. The pointer, the three keyboard
+    // routes and the accessibility press action all arrive here, so no route
+    // can quietly drift from the others or be left off a new one. A test
+    // shadows this method to see which routes arrive, rather than launching a
+    // browser on the machine running the suite.
+    function openHelpLink() {
+        if (ImageWriterSingleton) {
+            ImageWriterSingleton.openUrl(control.helpUrl)
+        } else {
+            Qt.openUrlExternally(control.helpUrl)
+        }
+    }
     
     // Single source of truth for label font (used by both label and TextMetrics)
     readonly property font labelFont: Qt.font({
         family: Style.fontFamilyBold,
-        pixelSize: Style.fontSizeFormLabel,
+        pointSize: Style.fontSizeFormLabel,
         bold: true
     })
     
@@ -36,18 +51,6 @@ Item {
     // This is independent of Layout.fillWidth constraints
     readonly property real naturalWidth: labelMetrics.width + optionButton.implicitWidth + Style.spacingMedium * 2 + Style.cardPadding
 
-    // Access imageWriter from parent context
-    property var imageWriter: {
-        var item = parent;
-        while (item) {
-            if (item.imageWriter !== undefined) {
-                return item.imageWriter;
-            }
-            item = item.parent;
-        }
-        return null;
-    }
-    
     // Measure label text independently for naturalWidth
     TextMetrics {
         id: labelMetrics
@@ -84,11 +87,17 @@ Item {
             // Optional help link under the label
             Text {
                 id: helpText
+                textFormat: Text.PlainText
                 Layout.alignment: Qt.AlignVCenter
-                visible: control.helpLabel !== "" && control.helpUrl !== ""
+                // String(): a QML url property is a JS object in Qt 6, not a
+                // string, so `helpUrl !== ""` compares an object to a string
+                // and is true even when the url is empty. The guard then
+                // reduced to the label alone, and a row given a label with
+                // no url offered a link that went nowhere.
+                visible: control.helpLabel !== "" && String(control.helpUrl) !== ""
                 text: control.helpLabel
                 font.family: Style.fontFamily
-                font.pixelSize: Style.fontSizeDescription
+                font.pointSize: Style.fontSizeDescription
                 color: helpText.activeFocus ? Style.raspberryRed : Style.buttonForegroundColor
                 font.underline: helpHover.hovered || helpText.activeFocus
                 
@@ -103,13 +112,7 @@ Item {
                 
                 TapHandler {
                     cursorShape: Qt.PointingHandCursor
-                    onTapped: {
-                        if (control.imageWriter) {
-                            control.imageWriter.openUrl(control.helpUrl)
-                        } else {
-                            Qt.openUrlExternally(control.helpUrl)
-                        }
-                    }
+                    onTapped: { control.openHelpLink() }
                 }
                 HoverHandler {
                     id: helpHover
@@ -118,35 +121,11 @@ Item {
                 }
                 
                 // Keyboard activation
-                Keys.onEnterPressed: {
-                    if (control.imageWriter) {
-                        control.imageWriter.openUrl(control.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(control.helpUrl)
-                    }
-                }
-                Keys.onReturnPressed: {
-                    if (control.imageWriter) {
-                        control.imageWriter.openUrl(control.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(control.helpUrl)
-                    }
-                }
-                Keys.onSpacePressed: {
-                    if (control.imageWriter) {
-                        control.imageWriter.openUrl(control.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(control.helpUrl)
-                    }
-                }
+                Keys.onEnterPressed: { control.openHelpLink() }
+                Keys.onReturnPressed: { control.openHelpLink() }
+                Keys.onSpacePressed: { control.openHelpLink() }
                 
-                Accessible.onPressAction: {
-                    if (control.imageWriter) {
-                        control.imageWriter.openUrl(control.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(control.helpUrl)
-                    }
-                }
+                Accessible.onPressAction: { control.openHelpLink() }
             }
         }
 

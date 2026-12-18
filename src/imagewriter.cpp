@@ -5,22 +5,32 @@
 
 #include "downloadextractthread.h"
 #include "imagewriter.h"
+#include "network_poll_action.h"
+#include "github_keys.h"
+#include "connect_device_signin.h"
+#include "dependencies/qrcodegen/qrcodegen.hpp"
+#include "eeprom_repo_override.h"
+#include "imagesizeparser.h"
+#include "imager_version.h"
 #include "writeprogresswatchdog.h"
 #include "embedded_config.h"
 #include "config.h"
 #include "file_operations.h"
+#include "privileged_io_glue.h"
+#include "privileged_io/privileged_writer.h"
 #include "drivelistitem.h"
 #include "customization_generator.h"
-#include "dependencies/drivelist/src/drivelist.hpp"
-#include "dependencies/sha256crypt/sha256crypt.h"
-#include "dependencies/yescrypt/yescrypt_wrapper.h"
+#include "drivelist/drivelist.h"
 #include "driveformatthread.h"
 #include "localfileextractthread.h"
 #include "systemmemorymanager.h"
 #include "downloadstatstelemetry.h"
 #include "wlancredentials.h"
+#include "wlan_security.h"
 #include "device_info.h"
 #include "platformquirks.h"
+#include "userfiles.h"
+#include "secureboot_crypto.h"
 #ifndef CLI_ONLY_BUILD
 #include "iconimageprovider.h"
 #include "iconmultifetcher.h"
@@ -28,9 +38,6 @@
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
 #endif
-#include <archive.h>
-#include <archive_entry.h>
-#include <lzma.h>
 #include <qjsondocument.h>
 #include <QJsonArray>
 #include <random>
@@ -39,11 +46,15 @@
 #include <QTextStream>
 #include <QProcess>
 #include <QRegularExpression>
+#include <cerrno>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QTimeZone>
 #include <QNetworkInterface>
 #include <QCoreApplication>
+#include <QPointer>
+#include <QDir>
+#include <QThread>
 #ifndef CLI_ONLY_BUILD
 #include <QQmlContext>
 #include <QWindow>
@@ -57,13 +68,17 @@
 #include <QHostAddress>
 #include <QDateTime>
 #include "curlfetcher.h"
+#include "rpibootthread.h"
+#include "fastbootflashthread.h"
+#include "fastbootflashthread.h"
+#include "connect_device_registrar.h"
 #include "curlnetworkconfig.h"
 #include <QDebug>
 #include <QJsonObject>
 #include <QTranslator>
-#include <QPasswordDigestor>
 #include <QVersionNumber>
 #include <QCryptographicHash>
+#include <QStringDecoder>
 #include <QRandomGenerator>
 #ifndef CLI_ONLY_BUILD
 #include <QDesktopServices>
@@ -77,14 +92,17 @@
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include "windows/usbdriver_windows.h"
 #include <QProcessEnvironment>
 #endif
 
 #ifdef Q_OS_LINUX
 #include "linux/stpanalyzer.h"
+#include <sys/reboot.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <pwd.h>
+#include <limits>
 #endif
 
 using namespace ImageOptions;
@@ -96,11 +114,32 @@ namespace {
 // Initialize static member for secure boot CLI override
 bool ImageWriter::_forceSecureBootEnabled = false;
 
+bool ImageWriter::s_desktopSandboxed = false;
+
+bool ImageWriter::sandboxRefuses(const char *what)
+{
+    if (s_desktopSandboxed)
+        qDebug() << "Sandboxed, not:" << what;
+    return s_desktopSandboxed;
+}
+
+#ifndef CLI_ONLY_BUILD
+ImageWriter *ImageWriter::s_qmlInstance = nullptr;
+
+ImageWriter *ImageWriter::create(QQmlEngine *, QJSEngine *)
+{
+    Q_ASSERT(s_qmlInstance);
+    // The instance is owned by main() (stack-allocated), not the QML engine.
+    QQmlEngine::setObjectOwnership(s_qmlInstance, QQmlEngine::CppOwnership);
+    return s_qmlInstance;
+}
+#endif
+
 ImageWriter::ImageWriter(QObject *parent)
     : QObject(parent),
       _cacheManager(nullptr),
       _waitingForCacheVerification(false),
-      _src(), _repo(QUrl(QString(OSLIST_URL))),
+      _src(), _repo(defaultOsListUrl()),
       _dst(), _parentCategory(), _osName(), _osReleaseDate(), _currentLang(), _currentLangcode(), _currentKeyboard(),
       _expectedHash(), _cmdline(), _config(), _firstrun(), _cloudinit(), _cloudinitNetwork(), _initFormat(),
       _downloadLen(0), _extrLen(0), _devLen(0), _dlnow(0), _verifynow(0),
@@ -114,12 +153,13 @@ ImageWriter::ImageWriter(QObject *parent)
       _engine(nullptr),
       _networkchecktimer(),
       _osListRefreshTimer(),
+      _screenReaderPollTimer(),
       _suspendInhibitor(nullptr),
       _thread(nullptr),
       _verifyEnabled(true), _multipleFilesInZip(false), _online(false), _extractSizeKnown(true),
       _settings(),
+      _secrets(_settings, rpi_imager::secretsMayPersist()),
       _translations(),
-      _trans(nullptr),
       _refreshIntervalOverrideMinutes(-1),
       _refreshJitterOverrideMinutes(-1),
 #ifndef CLI_ONLY_BUILD
@@ -131,6 +171,11 @@ ImageWriter::ImageWriter(QObject *parent)
       _progressWatchdog(nullptr),
       _forceSyncMode(false)
 {
+    _secrets.sealPlaintext();
+    if (!_secrets.persists())
+        qWarning() << "Running as an account other than the signed-in user;"
+                   << "passwords and keys entered will not be saved";
+
     // Initialise CacheManager
     _cacheManager = new CacheManager(this);
     
@@ -146,7 +191,22 @@ ImageWriter::ImageWriter(QObject *parent)
     _debugAsyncIO = true;       // Async I/O enabled by default for performance
     _debugIPv4Only = false;     // Use both IPv4 and IPv6 by default
     _debugSkipEndOfDevice = false; // Normal behavior; enable for counterfeit cards
-    
+    _debugIgnoreDeviceLimits = false; // Use device-reported I/O limits by default
+    // Rpiboot/fastboot support is off by default, but sticky once turned on:
+    // the people who need it (CM provisioning) want it every session, and
+    // re-entering the secret menu on every launch is needless friction.
+    _debugRpiboot = _settings.value(QStringLiteral("debug_rpiboot"), false).toBool();
+    _debugForceSecureBoot = false;  // No UI override; CLI flag still wins
+    _debugSignFastbootGadget = false; // CM5 special-reprovision-device (SBR then fastboot)
+
+    // Propagate a restored rpiboot setting to the poll thread; these only set
+    // atomics, so it is safe before polling starts.
+    if (_debugRpiboot) {
+        _drivelist.setRpibootEnabled(true);
+        _drivelist.setFastbootScanEnabled(true);
+        qDebug() << "Debug: Rpiboot/fastboot support enabled from saved settings";
+    }
+
     // Calculate optimal async queue depth based on system memory
     _debugAsyncQueueDepth = SystemMemoryManager::instance().getOptimalAsyncQueueDepth();
     
@@ -155,6 +215,11 @@ ImageWriter::ImageWriter(QObject *parent)
         qDebug() << "[FileOps]" << msg.c_str();
     });
     qDebug() << "FileOperations log callback installed";
+
+    // Probe the privileged-helper state so the QML layer can render
+    // its initial UI correctly (e.g. show "needs install" prompt on
+    // the device-selection page if applicable).
+    refreshPrivilegedHelperState();
 
     QString platform;
 #ifndef CLI_ONLY_BUILD
@@ -169,6 +234,24 @@ ImageWriter::ImageWriter(QObject *parent)
     }
     _device_info = std::make_unique<DeviceInfo>();
 
+#ifndef CLI_ONLY_BUILD
+    // QAccessible::isActive() has no change notification on macOS/Windows, so
+    // we poll. Toggling a screen reader is a deliberate user gesture, so a
+    // 500 ms cadence is plenty without being a measurable cost.
+    _screenReaderActiveCached = QAccessible::isActive();
+    _screenReaderPollTimer.setInterval(500);
+    connect(&_screenReaderPollTimer, &QTimer::timeout, this, [this]() {
+        const bool now = QAccessible::isActive();
+        if (now != _screenReaderActiveCached) {
+            _screenReaderActiveCached = now;
+            emit screenReaderActiveChanged();
+        }
+    });
+    _screenReaderPollTimer.start();
+#endif
+
+    PlatformQuirks::setClockFloor(IMAGER_SOURCE_EPOCH);
+
     if (::isEmbeddedMode())
     {
         connect(&_networkchecktimer, SIGNAL(timeout()), SLOT(pollNetwork()));
@@ -176,7 +259,14 @@ ImageWriter::ImageWriter(QObject *parent)
         changeKeyboard(detectPiKeyboard());
         if (_currentKeyboard.isEmpty())
             _currentKeyboard = "us";
-            _currentLang = "English";
+
+        // Outside the branch above, and deliberately: the locale scan below
+        // only names a language when it finds a translation matching it, so
+        // without a default here an unrecognised locale leaves the language
+        // empty and the interface with nothing to show. The indentation used
+        // to say this belonged to the keyboard fallback, which would have
+        // left exactly that gap whenever a keyboard was detected.
+        _currentLang = "English";
 
         {
             QString nvmem_blconfig_path = {};
@@ -212,14 +302,33 @@ ImageWriter::ImageWriter(QObject *parent)
                 if (blconfig_of_dir.cdUp()) {
                     QFile blconfig_file = QFile(blconfig_of_dir.path() + QDir::separator() + "nvmem");
                     if (blconfig_file.exists() && blconfig_file.open(blconfig_file.ReadOnly)) {
-                        const QByteArrayList eepromSettings = blconfig_file.readAll().split('\n');
+                        const QByteArray blconfigBytes = blconfig_file.readAll();
                         blconfig_file.close();
-                        for (const QByteArray &setting : eepromSettings)
+                        const QString fromEeprom =
+                            rpi_eeprom::repoUrlFromBlconfig(blconfigBytes);
+                        if (!fromEeprom.isEmpty())
                         {
-                            if (setting.startsWith("IMAGER_REPO_URL="))
+                            /* The same setting arriving from a URL handler
+                             * goes through isValidRepoUrl first; this one
+                             * came out of flash and went straight in, so a
+                             * file: URL there became the OS list.
+                             *
+                             * Only the scheme is insisted on, not the whole
+                             * of that check: a deployment may well point at
+                             * an https URL whose path does not end in .json,
+                             * and narrowing that here would quietly take its
+                             * list away.
+                             */
+                            const QUrl candidate(fromEeprom);
+                            if (isHttpUrl(candidate))
                             {
-                                _repo = setting.mid(16).trimmed();
+                                _repo = candidate;
                                 qDebug() << "Repository from EEPROM:" << _repo;
+                            }
+                            else
+                            {
+                                qWarning() << "Ignoring EEPROM repository that is"
+                                              " not an http(s) URL:" << fromEeprom;
                             }
                         }
                     }
@@ -267,11 +376,7 @@ ImageWriter::ImageWriter(QObject *parent)
 
     QDir dir(":/i18n", "rpi-imager_*.qm");
     const QStringList transFiles = dir.entryList();
-    QLocale currentLocale;
-    QStringList localeComponents = currentLocale.name().split('_');
-    QString currentlangcode;
-    if (!localeComponents.isEmpty())
-        currentlangcode = localeComponents.first();
+    QMap<QString, QString> langnames;  // langcode -> name in the menu
 
     for (const QString &tf : transFiles)
     {
@@ -279,13 +384,29 @@ ImageWriter::ImageWriter(QObject *parent)
 
         QLocale loc(langcode);
         /* Use "English" for "en" and not "American English" */
-        QString langname = (langcode == "en" ? "English" : loc.nativeLanguageName() );
-        _translations.insert(langname, langcode);
-        if (langcode == currentlangcode)
-        {
-            _currentLang = langname;
-            _currentLangcode = currentlangcode;
-        }
+        langnames.insert(langcode, langcode == "en" ? "English" : loc.nativeLanguageName());
+    }
+
+    /* A regional translation can have the same name as its language's: "pt"
+       and "pt-BR" are both "português". Keyed by name, one would replace the
+       other in the menu, so name the regional one after its region too. */
+    QHash<QString, int> nameUses;
+    for (const QString &langname : std::as_const(langnames))
+        nameUses[langname]++;
+    for (auto it = langnames.begin(); it != langnames.end(); ++it)
+    {
+        if (nameUses.value(it.value()) > 1 && it.key().contains('-'))
+            it.value() += QStringLiteral(" (%1)").arg(QLocale(it.key()).nativeTerritoryName());
+    }
+    for (auto it = langnames.cbegin(); it != langnames.cend(); ++it)
+        _translations.insert(it.value(), it.key());
+
+    // Only on a match, or the embedded build's English default above is lost
+    const QString localeLangcode = translationForLocale(QLocale(), langnames.keys());
+    if (!localeLangcode.isEmpty())
+    {
+        _currentLangcode = localeLangcode;
+        _currentLang = langnames.value(localeLangcode);
     }
 
     // Connect to CacheManager signals
@@ -313,6 +434,22 @@ ImageWriter::ImageWriter(QObject *parent)
     connect(&_drivelist, &DriveListModel::deviceRemoved,
             this, &ImageWriter::onSelectedDeviceRemoved);
     
+    // Forward connected rpiboot chip names to hardware list model for USB boot annotations
+    connect(&_drivelist, &DriveListModel::connectedRpibootChipsChanged,
+            &_hwlist, &HWListModel::setConnectedRpibootChips);
+
+    // Auto-bootstrap: when a new rpiboot device is detected, start sideloading fastbootd
+    connect(&_drivelist, &DriveListModel::rpibootDeviceDetected,
+            this, &ImageWriter::onRpibootDeviceDetected);
+
+    // The board never reaches the drive list, so this is the only point at
+    // which the user can be told why it is not there.
+    connect(&_drivelist, &DriveListModel::usbBootDeviceWithoutDriver, this, [this]() {
+        qDebug() << "USB boot device connected with no driver bound";
+        _usbDriverMissing = true;
+        emit error(tr("The Raspberry Pi USB boot driver is not installed."));
+    });
+
     // Connect drive list poll timing events for performance tracking
     // Only record polls that take longer than 200ms to avoid noise from normal fast polls
     connect(&_drivelist, &DriveListModel::eventDriveListPoll,
@@ -372,6 +509,15 @@ void ImageWriter::bringWindowToForeground()
         return;
     }
 
+    // winId() is a native handle only under a windowing plugin. The headless
+    // ones return a counter, which the macOS code then messages as an NSView:
+    // EXC_BAD_ACCESS on 0x1. Non-null is not enough of a test.
+    const QString platform = QGuiApplication::platformName();
+    if (platform.compare(QLatin1String("offscreen"), Qt::CaseInsensitive) == 0
+        || platform.compare(QLatin1String("minimal"), Qt::CaseInsensitive) == 0) {
+        return;
+    }
+
     // Get the native window handle and pass it to the platform-specific implementation
     void* windowHandle = reinterpret_cast<void*>(_mainWindow->winId());
     if (windowHandle) {
@@ -404,9 +550,21 @@ QString ImageWriter::readFileContents(const QString &filePath)
         return QString();
     }
 
-    QFile file(filePath);
+    // A file:// URL is accepted as well as a path, and converted here rather
+    // than by the caller. Every QML caller was stripping the scheme with a
+    // string replace, which leaves "/C:/Users/..." on Windows -- a leading
+    // slash that is not part of the path, so the open failed and the chosen
+    // file read as empty. QUrl::toLocalFile() knows the difference; six
+    // hand-written strips in QML did not.
+    const QString path = filePath.startsWith(QLatin1String("file:"))
+                             ? QUrl(filePath).toLocalFile()
+                             : filePath;
+
+    // Elevated, a picked file could be a link to one only root can read.
+    PlatformQuirks::InvokingUserFsScope asUser;
+    QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        qDebug() << "Failed to open file:" << filePath << "Error:" << file.errorString();
+        qDebug() << "Failed to open file:" << path << "Error:" << file.errorString();
         return QString();
     }
 
@@ -417,6 +575,17 @@ QString ImageWriter::readFileContents(const QString &filePath)
     return content.trimmed();
 }
 
+QString ImageWriter::localPathFromUrl(const QUrl &url) const
+{
+    // Anything that is not a local file url is returned as it came
+    return url.toString(QUrl::PreferLocalFile);
+}
+
+QUrl ImageWriter::fileUrlFromLocalPath(const QString &path) const
+{
+    return QUrl::fromLocalFile(QDir::fromNativeSeparators(path));
+}
+
 ImageWriter::~ImageWriter()
 {
     // Stop network monitoring first - the callback captures 'this' pointer
@@ -424,6 +593,24 @@ ImageWriter::~ImageWriter()
     qDebug() << "Stopping network monitoring";
     PlatformQuirks::stopNetworkMonitoring();
     
+    // Cancel FastbootFlashThread before stopping drive list polling.
+    // Both use libusb; concurrent libusb_exit (FastbootFlashThread) and
+    // libusb_init (DriveListModelPollThread) trigger a macOS libusb deadlock
+    // where darwin_exit holds active_contexts_lock while waiting for the
+    // IONotification thread, which itself needs that lock for a pending IOKit
+    // callback.  Stopping FastbootFlashThread first eliminates the conflict.
+    if (_fastbootFlashThread) {
+        qDebug() << "Stopping FastbootFlashThread";
+        _fastbootFlashThread->cancel();
+        if (!_fastbootFlashThread->wait(10000)) {
+            qWarning() << "FastbootFlashThread did not stop within 10s, terminating";
+            _fastbootFlashThread->terminate();
+            _fastbootFlashThread->wait();
+        }
+        delete _fastbootFlashThread;
+        _fastbootFlashThread = nullptr;
+    }
+
     // Stop background drive list polling
     qDebug() << "Stopping background drive list polling";
     _drivelist.stopPolling();
@@ -436,6 +623,22 @@ ImageWriter::~ImageWriter()
         _cacheManager = nullptr;
     }
 
+    // Give a user-triggered eject a chance to finish before teardown. Never
+    // terminate() it: killing the thread mid-DiskArbitration call is unsafe,
+    // and deleting a QThread that survived terminate() is a qFatal. If it is
+    // still flushing after the grace period, leave it to finish detached — the
+    // worker only reaches this object through a guarded QPointer, so it cannot
+    // touch a destroyed ImageWriter.
+    if (_manualEjectThread) {
+        qDebug() << "Waiting for manual eject thread to finish";
+        if (_manualEjectThread->wait(10000)) {
+            delete _manualEjectThread;
+        } else {
+            qWarning() << "Manual eject still running at teardown; leaving it to finish detached";
+        }
+        _manualEjectThread = nullptr;
+    }
+
     // Ensure any running thread is properly cleaned up
     if (_thread) {
         if (_thread->isRunning()) {
@@ -444,7 +647,13 @@ ImageWriter::~ImageWriter()
             if (!_thread->wait(10000)) {
                 qDebug() << "Thread did not finish within 10 seconds, terminating it";
                 _thread->terminate();
-                _thread->wait(2000);
+                // Re-read the member rather than using it again. terminate()
+                // lets the thread's own teardown run, and that path clears
+                // _thread -- so the wait() below was dereferencing a null
+                // pointer and taking the process with it, a segfault ten
+                // seconds after a write that would not stop.
+                if (_thread)
+                    _thread->wait(2000);
             }
         }
         delete _thread;
@@ -457,10 +666,15 @@ ImageWriter::~ImageWriter()
         _suspendInhibitor = nullptr;
     }
 
-    if (_trans)
+    for (QTranslator *trans : std::as_const(_translators))
     {
-        QCoreApplication::removeTranslator(_trans);
-        delete _trans;
+        // The application may already be gone: this is destroyed before it
+        // in the GUI, but a test binary holding the writer in a static
+        // outlives it, and removeTranslator() then warns about an instance
+        // that is not there rather than doing anything.
+        if (QCoreApplication::instance())
+            QCoreApplication::removeTranslator(trans);
+        delete trans;
     }
 }
 
@@ -478,25 +692,49 @@ void ImageWriter::setEngine(QQmlApplicationEngine *engine)
 }
 
 /* Set URL to download from */
-void ImageWriter::setSrc(const QUrl &url, quint64 downloadLen, quint64 extrLen, QByteArray expectedHash, bool multifilesinzip, QString parentcategory, QString osname, QByteArray initFormat, QString releaseDate)
+void ImageWriter::setSrc(const QUrl &url, quint64 downloadLen, quint64 extrLen, QByteArray expectedHash, bool multifilesinzip, QString parentcategory, QString osname, QByteArray initFormat, QString releaseDate, QString bmapUrl)
 {
     _src = url;
     _downloadLen = downloadLen;
-    _extrLen = extrLen;
     _expectedHash = expectedHash;
+    _extractSizeKnown = false;
+    _extrLen = extrLen;
     _multipleFilesInZip = multifilesinzip;
     _parentCategory = parentcategory;
     _osName = osname;
     _initFormat = (initFormat == "none") ? "" : initFormat;
     _osReleaseDate = releaseDate;
-    // If extract size is provided from manifest, we can trust it; otherwise assume known until proven otherwise
-    _extractSizeKnown = true;
+    _customisationCreatesUser = false;
+    _bmapUrl = bmapUrl;
+    // A licence belongs to the OS that named it; setEulaUrl() names the next.
+    _forgetEula();
+    _eulaUrl.clear();
+
     qDebug() << "setSrc: initFormat parameter:" << initFormat << "-> _initFormat set to:" << _initFormat;
 
     if (!_downloadLen && url.isLocalFile())
     {
         QFileInfo fi(url.toLocalFile());
         _downloadLen = fi.size();
+    }
+
+    // Size local files by what they contain, not by what they are called. A
+    // mislabelled download -- xz bytes under a .img name -- took the "not
+    // compressed" branch here and was sized at its compressed length, while
+    // the write path sniffed the same file and decompressed it. Progress ran
+    // past 400%, and the capacity check passed on a card far too small to
+    // hold the result.
+    if (!extrLen && _src.isLocalFile())
+    {
+        const auto measured = imagesize::measureLocalFile(_src.toLocalFile());
+        _extrLen = measured.uncompressedSize;
+        _extractSizeKnown = measured.sizeIsReliable;
+        if (measured.fileCount > 1)
+            _multipleFilesInZip = true;
+    }
+    else if (extrLen)
+    {
+        _extractSizeKnown = true;
     }
 }
 
@@ -506,6 +744,8 @@ void ImageWriter::setDst(const QString &device, quint64 deviceSize)
     _dst = device;
     _devLen = deviceSize;
     _selectedDeviceValid = !device.isEmpty();
+    _isRpibootDevice = false;  // Reset — setRpibootDevice() will re-set if needed
+    _isFastbootDevice = false;  // Reset — setFastbootDevice() will re-set if needed
 
     // Reset write completion state when device selection changes
     if (device.isEmpty()) {
@@ -513,6 +753,343 @@ void ImageWriter::setDst(const QString &device, quint64 deviceSize)
     }
 
     qDebug() << "Device selection changed to:" << device;
+}
+
+void ImageWriter::setRpibootDevice(const QString &deviceId,
+                                    const QString &storageTarget)
+{
+    _rpibootDeviceId = deviceId;
+    _rpibootStorageTarget = storageTarget;
+    _isRpibootDevice = true;
+    // And no longer the other kind. setFastbootDevice() clears this flag's
+    // counterpart for the same reason: choosePath() asks the fastboot
+    // question first, so a board selected here while that was still set
+    // would be sent down the fastboot path -- the imager talking fastboot to
+    // something that is not listening for it, having skipped the bootstrap
+    // that would have made it listen. Both states can be in the storage list
+    // at once, and the step that fills it in calls one setter per selection
+    // with no reset in between.
+    _isFastbootDevice = false;
+    _selectedDeviceValid = true;
+    // Set _dst to the rpiboot ID so readyToWrite() passes
+    _dst = deviceId;
+    _devLen = 0;
+
+    qDebug() << "rpiboot device selected:" << deviceId
+             << "storageTarget=" << (storageTarget.isEmpty() ? QStringLiteral("<unset>") : storageTarget);
+}
+
+bool ImageWriter::isRpibootDevice() const
+{
+    return _isRpibootDevice;
+}
+
+void ImageWriter::setFastbootDevice(const QString &device, quint64 size)
+{
+    // device format: "fastboot://bus:addr/blockdevice"
+    QString path = device;
+    if (path.startsWith("fastboot://"))
+        path = path.mid(11); // strip scheme
+
+    // Parse "bus:addr/blockdevice"
+    int slashIdx = path.indexOf('/');
+    if (slashIdx > 0) {
+        _fastbootId = path.left(slashIdx);
+        _fastbootBlockDevice = path.mid(slashIdx + 1);
+    } else {
+        _fastbootId = path;
+        _fastbootBlockDevice = QStringLiteral("mmcblk0");
+    }
+
+    _isFastbootDevice = true;
+    _isRpibootDevice = false;
+    _dst = device;
+    _devLen = size;
+    _selectedDeviceValid = true;
+
+    qDebug() << "Fastboot device selected:" << device
+             << "id=" << _fastbootId << "block=" << _fastbootBlockDevice;
+}
+
+bool ImageWriter::isFastbootDevice() const
+{
+    return _isFastbootDevice;
+}
+
+void ImageWriter::onRpibootDeviceDetected(const QString &deviceId,
+                                            uint8_t busNumber, uint8_t deviceAddress,
+                                            const QList<uint8_t> &portPath, uint16_t productId)
+{
+    // Only auto-bootstrap when rpiboot/fastboot debug mode is enabled
+    if (!_debugRpiboot)
+        return;
+
+    // Compute port path key for dedup
+    QString ppKey;
+    for (int i = 0; i < portPath.size(); ++i) {
+        if (i > 0) ppKey += '.';
+        ppKey += QString::number(portPath[i]);
+    }
+
+    // Skip if already bootstrapping this device
+    if (_bootstrappingDevices.contains(ppKey))
+        return;
+
+    _bootstrappingDevices.insert(ppKey);
+    // Hold the device's chip annotation across the handover from rpiboot to
+    // the fastboot gadget, during which it is on neither side of the bus.
+    _drivelist.setBootstrapInFlight(ppKey, true);
+    qDebug() << "Auto-bootstrap: starting rpiboot for" << ppKey << "deviceId=" << deviceId;
+
+    // Create DeviceInfo from parameters
+    RpibootThread::DeviceInfo devInfo;
+    devInfo.busNumber = busNumber;
+    devInfo.deviceAddress = deviceAddress;
+    for (const auto& p : portPath)
+        devInfo.portPath.push_back(p);
+
+    // Determine chip generation from PID
+    devInfo.chipGeneration = rpiboot::ChipGeneration::BCM2711; // safe default
+    if (auto gen = rpiboot::chipGenerationFromPid(productId))
+        devInfo.chipGeneration = *gen;
+
+    auto *thread = new RpibootThread(devInfo, _rpibootSideloadMode, this);
+    if (!_debugCustomFastbootGadget.isEmpty())
+        thread->setCustomFastbootGadget(_debugCustomFastbootGadget);
+    // Plumb the re-provisioning key through to FirmwareManager so the
+    // bootcode upload + gadget signing run on auto-bootstrap too — without
+    // this a pre-fused CM5 silently rejects the unsigned bootcode and the
+    // 15s re-enumerate timeout fires.
+    if (_debugSignFastbootGadget) {
+        QString rsaKey = _settings.value(QStringLiteral("secureboot_rsa_key")).toString();
+        if (rsaKey.isEmpty()) {
+            qWarning() << "Auto-bootstrap: re-provisioning enabled but no secure boot RSA key configured; "
+                          "uploaded bootcode will not be counter-signed and the device will reject it";
+        } else {
+            thread->setSignFastbootGadgetKey(rsaKey);
+        }
+        thread->setReprovisionDevice(true);
+    }
+
+    connect(thread, &RpibootThread::fastbootDeviceReady, this,
+            [this, ppKey](const QString &fastbootId) {
+                onBootstrapComplete(ppKey, fastbootId);
+            });
+    connect(thread, &RpibootThread::usbDriverMissing, this,
+            [this, ppKey]() {
+                _usbDriverMissing = true;
+                _bootstrapsMissingDriver.insert(ppKey);
+            });
+    connect(thread, &RpibootThread::error, this,
+            [this, ppKey](const QString &msg) {
+                onBootstrapError(ppKey, msg);
+            });
+    connect(thread, &RpibootThread::preparationStatusUpdate, this, &ImageWriter::onPreparationStatusUpdate);
+
+    _activeBootstrapThreads[ppKey] = thread;
+
+    // Pause drive scanning for the duration of the bootstrap.  The poll
+    // thread also calls libusb_get_device_list / scanRpibootDevices on a
+    // 1 s tick, and on macOS concurrent libusb access against the same
+    // bus while the bootstrap thread is doing sustained bulk transfers
+    // produces sporadic LIBUSB_ERROR_IO / NO_DEVICE failures partway
+    // through boot.img upload (variable cutoff at ~12-14 MB).  Same
+    // pattern the regular write path uses while WriteState != Idle.
+    qDebug() << "Auto-bootstrap: pausing drive scan to avoid concurrent libusb access";
+    _drivelist.pausePolling();
+
+    thread->start();
+}
+
+void ImageWriter::onBootstrapComplete(const QString &portPathKey, const QString &fastbootId)
+{
+    qDebug() << "Auto-bootstrap complete:" << portPathKey << "fastbootId=" << fastbootId;
+
+    // Clean up the thread
+    if (_activeBootstrapThreads.contains(portPathKey)) {
+        _activeBootstrapThreads[portPathKey]->deleteLater();
+        _activeBootstrapThreads.remove(portPathKey);
+    }
+    _bootstrappingDevices.remove(portPathKey);
+
+    // Enable fastboot scanning so the poll thread discovers storage devices,
+    // then unpause polling — paired with pausePolling() in the bootstrap kickoff.
+    _drivelist.setFastbootScanEnabled(true);
+    if (_activeBootstrapThreads.isEmpty()) {
+        qDebug() << "Auto-bootstrap: resuming drive scan";
+        _drivelist.resumePolling();
+    }
+}
+
+void ImageWriter::onBootstrapError(const QString &portPathKey, const QString &msg)
+{
+    qWarning() << "Auto-bootstrap error for" << portPathKey << ":" << msg;
+
+    // Clean up the thread
+    if (_activeBootstrapThreads.contains(portPathKey)) {
+        _activeBootstrapThreads[portPathKey]->deleteLater();
+        _activeBootstrapThreads.remove(portPathKey);
+    }
+    _bootstrappingDevices.remove(portPathKey);
+    // The device is not coming back on its own, so stop holding its
+    // annotation — the next poll that doesn't see the port clears it.
+    _drivelist.setBootstrapInFlight(portPathKey, false);
+
+    // Unpause drive scanning when the last bootstrap finishes (success or
+    // error).  Only resume once no bootstraps remain in flight, in case
+    // multiple devices are being bootstrapped simultaneously.
+    if (_activeBootstrapThreads.isEmpty()) {
+        qDebug() << "Auto-bootstrap: resuming drive scan after error";
+        _drivelist.resumePolling();
+    }
+
+    // Other bootstrap failures stay in the log, since nothing the user asked
+    // for has failed. A missing driver is the exception: the board can never
+    // be written until it is installed.
+    if (_bootstrapsMissingDriver.remove(portPathKey))
+        emit error(msg);
+}
+
+QUrl ImageWriter::resolveFlashSource() const
+{
+    // The regular write path substitutes a file:// URL for _src when a
+    // verified cache exists, so libcurl reads off disk instead of going to
+    // the network. The fastboot handoff did not, which meant a fastboot
+    // write always hit the network even with the image fully cached -- and
+    // showed up as "Recv failure: Connection reset by peer" to a user who
+    // could see the download had already happened.
+    //
+    // Verified is the condition, not merely present: an unverified cache
+    // file may be a partial download, and writing that to a board is worse
+    // than fetching it again.
+    if (!_cacheManager || _expectedHash.isEmpty())
+        return _src;
+    if (!_cacheManager->hasPotentialCache(_expectedHash))
+        return _src;
+
+    const auto cacheStatus = _cacheManager->getCacheStatus();
+    if (!cacheStatus.verificationComplete || !cacheStatus.isValid) {
+        qDebug() << "FastbootFlashThread: cached file present but not yet"
+                    " verified — falling back to network download";
+        return _src;
+    }
+
+    qDebug() << "FastbootFlashThread: using verified cache file"
+             << cacheStatus.cacheFileName;
+    return QUrl::fromLocalFile(cacheStatus.cacheFileName);
+}
+
+QString ImageWriter::resolveFastbootStorageTarget() const
+{
+    // Drives both where the image is written and the BOOT_ORDER nibble set
+    // in the EEPROM afterwards. Empty means the rpiboot selection did not
+    // carry one through; eMMC is the only storage every compute module is
+    // guaranteed to have, so it is the safe fallback -- but the mismatch is
+    // logged, because the resulting BOOT_ORDER will not be what the user
+    // picked.
+    if (!_rpibootStorageTarget.isEmpty())
+        return _rpibootStorageTarget;
+
+    qWarning() << "rpiboot fastboot handoff: no storage target carried"
+                  " through selection --- defaulting to mmcblk0;"
+                  " EEPROM BOOT_ORDER will reflect SD/eMMC, not the"
+                  " user's intended target";
+    return QStringLiteral("mmcblk0");
+}
+
+void ImageWriter::onRpibootFastbootReady(const QString &fastbootId)
+{
+    qDebug() << "rpiboot fastboot device ready:" << fastbootId;
+
+    if (_rpibootThread) {
+        _rpibootThread->deleteLater();
+        _rpibootThread = nullptr;
+    }
+
+    // Resolve cache before starting the flash thread.  The regular
+    // (non-fastboot) write path at startWrite() does this — if a cached
+    // image exists and has been background-verified, it substitutes a
+    // file:// URL for _src so libcurl reads off disk instead of going to
+    // the network.  Without the same logic here, fastboot writes always
+    // hit the network even when the OS image is fully cached locally,
+    // which is what produced the "Recv failure: Connection reset by peer"
+    // we just saw despite the user reporting a cached image.
+    const QUrl flashSrc = resolveFlashSource();
+
+    // Start FastbootFlashThread.  Use the storage target the user picked
+    // in the wizard --- this drives both where the image is written and
+    // the BOOT_ORDER nibble we'll set in the EEPROM afterwards.  An empty
+    // target here means the rpiboot selection didn't carry one through,
+    // in which case fall back to the eMMC (the only storage every CM is
+    // guaranteed to have) and log a warning so the mismatch is visible
+    // in support logs.
+    const QString storageTarget = resolveFastbootStorageTarget();
+    _fastbootFlashThread = new FastbootFlashThread(fastbootId, storageTarget, flashSrc, _downloadLen, _extrLen, _expectedHash, this);
+    _configureAndStartFastbootFlash();
+}
+
+void ImageWriter::onRpibootError(const QString &msg)
+{
+    qWarning() << "rpiboot error:" << msg;
+
+    if (_rpibootThread) {
+        _rpibootThread->deleteLater();
+        _rpibootThread = nullptr;
+    }
+
+    onError(msg);
+}
+
+static QString bundledUsbDriverInf()
+{
+    return QDir::toNativeSeparators(QCoreApplication::applicationDirPath()
+                                    + QStringLiteral("/rpiboot-winusb.inf"));
+}
+
+bool ImageWriter::canInstallUsbDriver() const
+{
+#ifdef Q_OS_WIN
+    return QFileInfo::exists(bundledUsbDriverInf());
+#else
+    return false;
+#endif
+}
+
+void ImageWriter::installUsbDriver()
+{
+#ifdef Q_OS_WIN
+    if (_usbDriverInstalling)
+        return;
+    _usbDriverInstalling = true;
+    const std::wstring inf = bundledUsbDriverInf().toStdWString();
+    QPointer<ImageWriter> self(this);
+    QThread *worker = QThread::create([self, inf]() {
+        unsigned long detail = 0;
+        const auto result = UsbDriverWindows::installRpibootDriver(inf, detail);
+        qDebug() << "USB driver install: result" << static_cast<int>(result) << "detail" << detail;
+        QMetaObject::invokeMethod(qApp, [self, result, detail]() {
+            if (!self)
+                return;
+            self->_usbDriverInstalling = false;
+            using R = UsbDriverWindows::InstallResult;
+            if (result == R::Installed) {
+                self->_usbDriverMissing = false;
+                emit self->usbDriverInstallFinished(true,
+                    tr("The driver is installed. If your device does not appear within a few seconds, unplug it and plug it in again."));
+            } else if (result == R::Declined) {
+                emit self->usbDriverInstallFinished(false,
+                    tr("The driver was not installed because administrator permission was not given."));
+            } else {
+                emit self->usbDriverInstallFinished(false,
+                    tr("The driver could not be installed (error %1).").arg(detail));
+            }
+        }, Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
+#else
+    emit usbDriverInstallFinished(false, tr("Installing a USB driver is only needed on Windows."));
+#endif
 }
 
 /* Returns true if src and dst are set and destination device is still valid */
@@ -559,8 +1136,605 @@ QString ImageWriter::getHardwareName()
 }
 
 /* Start writing */
+// Configure the fastboot flash thread and start it.
+//
+// Two paths reach this with a device already in fastboot mode: the one that
+// has just sideloaded it there, and the one where the user picked a fastboot
+// storage device directly. Both configured the thread with the same
+// forty-five lines -- customisation, the bmap URL, the Connect organisation
+// registration, ten signal connections and the telemetry -- differing only in
+// indentation and the wording of two comments.
+void ImageWriter::_configureAndStartFastbootFlash()
+{
+    _fastbootFlashThread->setImageCustomisation(_config, _cmdline, _firstrun, _cloudinit, _cloudinitNetwork, _initFormat);
+    _fastbootFlashThread->setVerifyEnabled(_verifyEnabled);
+    if (!_bmapUrl.isEmpty())
+        _fastbootFlashThread->setBmapUrl(QUrl(_bmapUrl));
+
+    // Propagate Raspberry Pi Connect organisation registration.
+    // The API key is persisted in QSettings but never handed back to
+    // QML; read it directly here and forward to the flash thread.
+    // Only applies when "Raspberry Pi Connect for Organisations" is
+    // enabled in App Options.
+    QString orgKey, orgDesc;
+    if (_connectOrgRegistrationForWrite(orgKey, orgDesc))
+        _fastbootFlashThread->setConnectRegistration(orgKey, orgDesc);
+    connect(_fastbootFlashThread, &FastbootFlashThread::success, this, &ImageWriter::onSuccess);
+    connect(_fastbootFlashThread, &FastbootFlashThread::usbDriverMissing, this, [this]() { _usbDriverMissing = true; });
+    connect(_fastbootFlashThread, &FastbootFlashThread::error, this, &ImageWriter::onError);
+    connect(_fastbootFlashThread, &FastbootFlashThread::preparationStatusUpdate, this, &ImageWriter::onPreparationStatusUpdate);
+    connect(_fastbootFlashThread, &FastbootFlashThread::downloadProgress, this, [this](quint64 now, quint64 total) {
+        emit downloadProgress(QVariant(now), QVariant(total));
+    });
+    connect(_fastbootFlashThread, &FastbootFlashThread::writeProgress, this, [this](quint64 now, quint64 total) {
+        emit writeProgress(QVariant(now), QVariant(total));
+    });
+    connect(_fastbootFlashThread, &FastbootFlashThread::verifyProgress, this, [this](quint64 now, quint64 total) {
+        if (_writeState != WriteState::Verifying && _writeState != WriteState::Finalizing &&
+            _writeState != WriteState::Succeeded && _writeState != WriteState::Cancelling)
+            setWriteState(WriteState::Verifying);
+        emit verifyProgress(QVariant(now), QVariant(total));
+    });
+    connect(_fastbootFlashThread, &FastbootFlashThread::finalizing, this, &ImageWriter::onFinalizing);
+    connect(_fastbootFlashThread, &FastbootFlashThread::writing, this, [this]() {
+        setWriteState(WriteState::Writing);
+        startProgressPolling();
+    });
+
+    // Clean up thread pointer when finished
+    connect(_fastbootFlashThread, &QThread::finished, this, [this]() {
+        if (_fastbootFlashThread) {
+            _fastbootFlashThread->deleteLater();
+            _fastbootFlashThread = nullptr;
+        }
+    });
+
+    // Wire fastboot timing events and progress to PerformanceStats
+    connect(_fastbootFlashThread, &FastbootFlashThread::eventFastbootDeviceOpen,
+            this, [this](quint32 ms, bool ok, QString meta){
+                _performanceStats->recordEvent(PerformanceStats::EventType::FastbootDeviceOpen, ms, ok, meta);
+            });
+    connect(_fastbootFlashThread, &FastbootFlashThread::downloadProgress,
+            this, [this](quint64 now, quint64 total){
+                _performanceStats->recordDownloadProgress(now, total);
+            });
+    connect(_fastbootFlashThread, &FastbootFlashThread::writeProgress,
+            this, [this](quint64 now, quint64 total){
+                _performanceStats->recordWriteProgress(now, total);
+            });
+    connect(_fastbootFlashThread, &FastbootFlashThread::verifyProgress,
+            this, [this](quint64 now, quint64 total){
+                _performanceStats->recordVerifyProgress(now, total);
+            });
+
+    _fastbootFlashThread->start();
+}
+
+// Point the thread at a cache file for this download, if caching is on.
+//
+// Both write paths did this identically; only the condition guarding it
+// differs between them, which is why the condition stays with each caller.
+void ImageWriter::_attachDownloadCache()
+{
+    // Use CacheManager to setup cache for download
+    QString cacheFilePath;
+    if (_cacheManager->setupCacheForDownload(_expectedHash, _downloadLen, cacheFilePath))
+    {
+        qDebug() << "Setting up cache file for download:" << cacheFilePath;
+        _thread->setCacheFile(cacheFilePath, _downloadLen);
+        // Connect to CacheManager for cache updates (extract uncompressed hash from signal)
+        connect(_thread, &DownloadThread::cacheFileHashUpdated,
+                this, [this](const QByteArray& cacheFileHash, const QByteArray& imageHash) {
+                    qDebug() << "DownloadThread cache update - cacheFileHash:" << cacheFileHash << "imageHash:" << imageHash;
+                    // Update cache with both uncompressed hash (imageHash) and compressed hash (cacheFileHash)
+                    _cacheManager->updateCacheFile(imageHash, cacheFileHash);
+                });
+    }
+    else
+    {
+        qDebug() << "Cache setup failed or disabled - proceeding without caching";
+    }
+}
+
+// Start the configured thread and begin reporting progress.
+//
+// A multi-file archive is unpacked onto a filesystem rather than written as
+// an image, so the card is formatted first and the write starts from that
+// thread's success signal instead of directly.
+void ImageWriter::_startConfiguredWrite()
+{
+    if (_multipleFilesInZip)
+    {
+        static_cast<DownloadExtractThread *>(_thread)->enableMultipleFileExtraction();
+        DriveFormatThread *dft = new DriveFormatThread(_dst.toLatin1(), this);
+        connect(dft, SIGNAL(success()), _thread, SLOT(start()));
+        connect(dft, SIGNAL(error(QString)), SLOT(onError(QString)));
+        connect(dft, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
+        connect(dft, &DriveFormatThread::eventDriveFormat,
+                this, [this](quint32 durationMs, bool success){
+                    _performanceStats->recordEvent(PerformanceStats::EventType::DriveFormat, durationMs, success);
+                });
+        dft->start();
+        setWriteState(WriteState::Writing);
+    }
+    else
+    {
+        _thread->start();
+        setWriteState(WriteState::Writing);
+    }
+
+    startProgressPolling();
+}
+
+// Wire up the freshly constructed DownloadThread.
+//
+// startWrite() and the continuation that resumes after cache verification
+// both built a thread and then configured it with the same three hundred
+// lines: the extract total, roughly thirty signal connections, the telemetry
+// events, verification, the user agent, the customisation payloads and every
+// debug switch. The two copies differed by a comment and the prefix on one
+// qDebug line, and nothing kept them in step -- which is how the empty-source
+// check came to exist on one write path and not the other.
+// Where the download counter is reported, if anywhere.
+static QByteArray telemetryEndpoint()
+{
+    // "off" as well as empty, because empty cannot be expressed on Windows.
+    // Setting a variable to an empty string there deletes it -- the CRT's
+    // _putenv_s does, and so does the shell -- so a caller asking for silence
+    // the POSIX way is indistinguishable from one who set nothing at all, and
+    // this fell through to the production endpoint.
+    //
+    // That is not only a user's problem: the suite sets this empty precisely so
+    // a fabricated write does not post a download counter to production, and on
+    // Windows that protection did nothing at all.
+    if (qEnvironmentVariableIsSet("RPI_IMAGER_TELEMETRY_URL")) {
+        const QByteArray value = qgetenv("RPI_IMAGER_TELEMETRY_URL");
+        if (value.compare("off", Qt::CaseInsensitive) == 0)
+            return QByteArray();
+        return value;
+    }
+    return QByteArray(TELEMETRY_URL);
+}
+
+void ImageWriter::_configureWriteThread()
+{
+    // Set the extract size for accurate write progress (compressed images have larger extracted size)
+    _thread->setExtractTotal(_extrLen > 0 ? _extrLen : _downloadLen);
+
+    connect(_thread, SIGNAL(success()), SLOT(onSuccess()));
+    connect(_thread, SIGNAL(error(QString)), SLOT(onError(QString)));
+    connect(_thread, &DownloadThread::privilegedHelperRequired,
+            this, &ImageWriter::refreshPrivilegedHelperState);
+    connect(_thread, SIGNAL(finalizing()), SLOT(onFinalizing()));
+    connect(_thread, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
+    connect(_thread, &DownloadThread::ejectStarted, this, &ImageWriter::onEjectStarted);
+    connect(_thread, &DownloadThread::ejectFinished, this, &ImageWriter::onEjectFinished);
+    // Clean up the thread that finished, held through a QPointer, and clear
+    // the member only if it still names that thread.
+    //
+    // finished() is queued, and a caller writing a second card is already
+    // inside the next write by the time the previous thread's arrives. The
+    // member is then the new, running thread: deleting that killed the write
+    // outright, leaving the state machine in Finalizing with nothing left to
+    // end it. A raw captured pointer is no better, because startWrite() has
+    // already called deleteLater() on the old thread; the QPointer is what
+    // makes a late arrival harmless either way.
+    connect(_thread, &QThread::finished, this, [this, finished = QPointer<DownloadThread>(_thread)]() {
+        if (finished)
+            finished->deleteLater();
+        if (_thread == finished)
+            _thread = nullptr;
+    });
+
+    // Connect to progress signals if this is a DownloadExtractThread
+    DownloadExtractThread *downloadThread = qobject_cast<DownloadExtractThread*>(_thread);
+    if (downloadThread) {
+        connect(downloadThread, &DownloadExtractThread::downloadProgressChanged,
+                this, &ImageWriter::downloadProgress);
+        connect(downloadThread, &DownloadExtractThread::writeProgressChanged,
+                this, &ImageWriter::writeProgress);
+        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
+                this, &ImageWriter::verifyProgress);
+        
+        // Connect async write progress signal for event-driven UI updates during WaitForPendingWrites
+        // This signal is emitted from IOCP completion callbacks, providing real-time progress
+        connect(downloadThread, &DownloadThread::asyncWriteProgress,
+                this, &ImageWriter::writeProgress, Qt::QueuedConnection);
+        
+        // Capture progress for performance stats (lightweight - just stores raw samples)
+        connect(downloadThread, &DownloadExtractThread::downloadProgressChanged,
+                this, [this](quint64 now, quint64 total){
+                    _performanceStats->recordDownloadProgress(now, total);
+                });
+        connect(downloadThread, &DownloadExtractThread::decompressProgressChanged,
+                this, [this](quint64 now, quint64 total){
+                    _performanceStats->recordDecompressProgress(now, total);
+                });
+        connect(downloadThread, &DownloadExtractThread::writeProgressChanged,
+                this, [this](quint64 now, quint64 total){
+                    _performanceStats->recordWriteProgress(now, total);
+                });
+        connect(downloadThread, &DownloadThread::asyncWriteProgress,
+                this, [this](quint64 now, quint64 total){
+                    _performanceStats->recordWriteProgress(now, total);
+                }, Qt::QueuedConnection);
+        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
+                this, [this](quint64 now, quint64 total){
+                    _performanceStats->recordVerifyProgress(now, total);
+                });
+        
+        // Also transition state to Verifying when verify progress first arrives
+        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
+                this, [this](quint64 /*now*/, quint64 /*total*/){
+                    if (_writeState != WriteState::Verifying && _writeState != WriteState::Finalizing &&
+                        _writeState != WriteState::Succeeded && _writeState != WriteState::Cancelling)
+                        setWriteState(WriteState::Verifying);
+                });
+        
+        // Capture ring buffer stall events for time-series correlation
+        connect(downloadThread, &DownloadExtractThread::eventRingBufferStats,
+                this, [this](qint64 timestampMs, quint32 durationMs, QString metadata){
+                    // Record as an event with explicit startMs from the stall timestamp
+                    PerformanceStats::TimedEvent event;
+                    event.type = PerformanceStats::EventType::RingBufferStarvation;
+                    event.startMs = static_cast<uint32_t>(timestampMs);
+                    event.durationMs = durationMs;
+                    event.metadata = metadata;
+                    event.success = true;
+                    event.bytesTransferred = 0;
+                    _performanceStats->addEvent(event);
+                });
+        
+        // Pipeline timing summary events (emitted at end of extraction)
+        connect(downloadThread, &DownloadExtractThread::eventPipelineDecompressionTime,
+                this, [this](quint32 totalMs, quint64 bytesDecompressed){
+                    _performanceStats->recordTransferEvent(
+                        PerformanceStats::EventType::PipelineDecompressionTime,
+                        totalMs, bytesDecompressed, true,
+                        QString("bytes: %1 MB").arg(bytesDecompressed / (1024*1024)));
+                });
+        connect(downloadThread, &DownloadExtractThread::eventPipelineRingBufferWaitTime,
+                this, [this](quint32 totalMs, quint64 bytesRead){
+                    _performanceStats->recordTransferEvent(
+                        PerformanceStats::EventType::PipelineRingBufferWaitTime,
+                        totalMs, bytesRead, true,
+                        QString("bytes: %1 MB").arg(bytesRead / (1024*1024)));
+                });
+        connect(downloadThread, &DownloadExtractThread::eventWriteRingBufferStats,
+                this, [this](quint64 producerStalls, quint64 consumerStalls, 
+                             quint64 producerWaitMs, quint64 consumerWaitMs){
+                    QString metadata = QString("producer_stalls: %1 (%2 ms); consumer_stalls: %3 (%4 ms)")
+                        .arg(producerStalls).arg(producerWaitMs)
+                        .arg(consumerStalls).arg(consumerWaitMs);
+                    // Use combined wait time as duration for the event
+                    quint32 totalWaitMs = static_cast<quint32>(producerWaitMs + consumerWaitMs);
+                    _performanceStats->recordEvent(
+                        PerformanceStats::EventType::WriteRingBufferStats,
+                        totalWaitMs, true, metadata);
+                });
+    }
+    
+    // Connect performance event signals from DownloadThread
+    connect(_thread, &DownloadThread::eventDriveUnmount,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveUnmount, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventDriveUnmountVolumes,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveUnmountVolumes, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventDriveDiskClean,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveDiskClean, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventHelperLaunch,
+            this, [this](quint32 durationMs, bool success, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::HelperLaunch, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventDriveRescan,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveRescan, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventDriveOpen,
+            this, [this](quint32 durationMs, bool success, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveOpen, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventDriveAuthorization,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveAuthorization, durationMs, success);
+                // Start the progress watchdog only after device authorization completes.
+                // On macOS, authorization shows system dialogs (passkey + removable media access)
+                // that can take an indeterminate amount of time. Starting the watchdog earlier
+                // would cause false stall detection during this auth period. (#1511)
+                if (success && _progressWatchdog && _thread) {
+                    _progressWatchdog->start(_thread);
+                }
+            });
+    // Stop the watchdog before the post-write sync. The fdatasync/fsync can
+    // block for minutes on slow cards and no progress indicators advance during
+    // it, so the watchdog would otherwise fire a false stall timeout.
+    // BlockingQueuedConnection ensures the watchdog is stopped before the
+    // download thread enters fdatasync (safe — main thread never waits on
+    // the download thread during normal operation).
+    connect(_thread, &DownloadThread::finalSyncStarting,
+            this, [this](){
+                if (_progressWatchdog) {
+                    _progressWatchdog->stop();
+                }
+            }, Qt::BlockingQueuedConnection);
+    connect(_thread, &DownloadThread::eventDriveMbrZeroing,
+            this, [this](quint32 durationMs, bool success, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DriveMbrZeroing, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventDirectIOAttempt,
+            this, [this](bool attempted, bool succeeded, bool currentlyEnabled, int errorCode, QString errorMessage){
+                QString metadata = QString("attempted: %1; succeeded: %2; currently_enabled: %3; error_code: %4; error: %5")
+                    .arg(attempted ? "yes" : "no")
+                    .arg(succeeded ? "yes" : "no")
+                    .arg(currentlyEnabled ? "yes" : "no")
+                    .arg(errorCode)
+                    .arg(errorMessage.isEmpty() ? "none" : errorMessage);
+                _performanceStats->recordEvent(PerformanceStats::EventType::DirectIOAttempt, 0, currentlyEnabled, metadata);
+                // Update systemInfo with actual direct I/O state now that we know it
+                _performanceStats->updateDirectIOEnabled(currentlyEnabled);
+            });
+    connect(_thread, &DownloadThread::eventCustomisation,
+            this, [this](quint32 durationMs, bool success, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::Customisation, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventCustomisationVerify,
+            this, [this](quint32 durationMs, bool success, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::CustomisationVerify, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventFinalSync,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::FinalSync, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventVerify,
+            this, [this](quint32 durationMs, bool success, QByteArray writeHash, QByteArray verifyHash){
+                QString metadata = QString("Post-write verification; writeHash: %1; verifyHash: %2")
+                    .arg(QString::fromLatin1(writeHash), QString::fromLatin1(verifyHash));
+                _performanceStats->recordEvent(PerformanceStats::EventType::HashComputation, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventPeriodicSync,
+            this, [this](quint32 durationMs, bool success, quint64 bytesWritten){
+                QString metadata = QString("at %1 MB").arg(bytesWritten / (1024 * 1024));
+                _performanceStats->recordEvent(PerformanceStats::EventType::PeriodicSync, durationMs, success, metadata);
+            });
+    connect(_thread, &DownloadThread::eventImageExtraction,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::ImageExtraction, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventPartitionTableWrite,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::PartitionTableWrite, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventFatPartitionSetup,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::FatPartitionSetup, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventDeviceClose,
+            this, [this](quint32 durationMs, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DeviceClose, durationMs, success);
+            });
+    connect(_thread, &DownloadThread::eventHelperSessionSummary,
+            this, [this](quint32 durationMs, QString metadata){
+                _performanceStats->recordEvent(
+                    PerformanceStats::EventType::HelperSessionSummary,
+                    durationMs, true, metadata);
+            });
+    connect(_thread, &DownloadThread::eventDeviceIOTimeout,
+            this, [this](quint32 pendingWrites, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DeviceIOTimeout, 
+                    30000, false, QString("pending=%1; %2").arg(pendingWrites).arg(metadata));
+            });
+    connect(_thread, &DownloadThread::eventQueueDepthReduction,
+            this, [this](int oldDepth, int newDepth, int pendingWrites){
+                _performanceStats->recordEvent(PerformanceStats::EventType::QueueDepthReduction, 0, true,
+                    QString("depth=%1->%2; pending=%3").arg(oldDepth).arg(newDepth).arg(pendingWrites));
+            });
+    connect(_thread, &DownloadThread::eventDrainAndHotSwap,
+            this, [this](quint32 durationMs, int pendingBefore, bool success){
+                _performanceStats->recordEvent(PerformanceStats::EventType::DrainAndHotSwap, durationMs, success,
+                    QString("pending=%1").arg(pendingBefore));
+            });
+    connect(_thread, &DownloadThread::syncFallbackActivated,
+            this, [this](QString reason){
+                _performanceStats->recordEvent(PerformanceStats::EventType::SyncFallbackActivated, 0, true, reason);
+                emit operationWarning(reason);
+            });
+    connect(_thread, &DownloadThread::requestWriteRestart,
+            this, &ImageWriter::restartWrite);
+    connect(_thread, &DownloadThread::eventNetworkRetry,
+            this, [this](quint32 sleepMs, QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::NetworkRetry, sleepMs, true, metadata);
+            });
+    connect(_thread, &DownloadThread::eventNetworkConnectionStats,
+            this, [this](QString metadata){
+                _performanceStats->recordEvent(PerformanceStats::EventType::NetworkConnectionStats, 0, true, metadata);
+            });
+    
+    // Write timing breakdown signals (for detailed hypothesis testing)
+    connect(_thread, &DownloadThread::eventWriteTimingBreakdown,
+            this, [this](quint32 totalWriteOps, quint64 totalSyscallMs, quint64 totalPreHashWaitMs,
+                         quint64 totalPostHashWaitMs, quint64 totalSyncMs, quint32 syncCount){
+                QString metadata = QString("writeOps: %1; syscallMs: %2; preHashWaitMs: %3; postHashWaitMs: %4; syncMs: %5; syncCount: %6")
+                    .arg(totalWriteOps).arg(totalSyscallMs).arg(totalPreHashWaitMs)
+                    .arg(totalPostHashWaitMs).arg(totalSyncMs).arg(syncCount);
+                // Use total time (syscall + hash waits) as duration
+                quint32 totalMs = static_cast<quint32>(totalSyscallMs + totalPreHashWaitMs + totalPostHashWaitMs);
+                _performanceStats->recordEvent(PerformanceStats::EventType::WriteTimingBreakdown, totalMs, true, metadata);
+            });
+    connect(_thread, &DownloadThread::eventWriteSizeDistribution,
+            this, [this](quint32 minSizeKB, quint32 maxSizeKB, quint32 avgSizeKB, quint64 totalBytes, quint32 writeCount){
+                QString metadata = QString("minKB: %1; maxKB: %2; avgKB: %3; totalBytes: %4; count: %5")
+                    .arg(minSizeKB).arg(maxSizeKB).arg(avgSizeKB).arg(totalBytes).arg(writeCount);
+                _performanceStats->recordEvent(PerformanceStats::EventType::WriteSizeDistribution, 0, true, metadata);
+            });
+    connect(_thread, &DownloadThread::eventWriteAfterSyncImpact,
+            this, [this](quint32 avgThroughputBeforeSyncKBps, quint32 avgThroughputAfterSyncKBps, quint32 sampleCount){
+                QString metadata = QString("beforeSyncKBps: %1; afterSyncKBps: %2; samples: %3")
+                    .arg(avgThroughputBeforeSyncKBps).arg(avgThroughputAfterSyncKBps).arg(sampleCount);
+                // Calculate the impact percentage (positive = degradation after sync)
+                int impactPercent = 0;
+                if (avgThroughputBeforeSyncKBps > 0) {
+                    impactPercent = static_cast<int>(100 * (static_cast<int>(avgThroughputBeforeSyncKBps) - static_cast<int>(avgThroughputAfterSyncKBps)) / static_cast<int>(avgThroughputBeforeSyncKBps));
+                }
+                metadata += QString("; impactPercent: %1").arg(impactPercent);
+                _performanceStats->recordEvent(PerformanceStats::EventType::WriteAfterSyncImpact, 0, true, metadata);
+            });
+    connect(_thread, &DownloadThread::eventAsyncIOConfig,
+            this, [this](bool enabled, bool supported, int queueDepth, quint32 pendingAtEnd,
+                         bool zeroCopyEngaged, quint64 zeroCopySubmits, quint64 copySubmits){
+                QString metadata = QString("enabled: %1; supported: %2; queueDepth: %3; pendingAtEnd: %4; "
+                                           "zeroCopyEngaged: %5; zeroCopySubmits: %6; copySubmits: %7")
+                    .arg(enabled).arg(supported).arg(queueDepth).arg(pendingAtEnd)
+                    .arg(zeroCopyEngaged).arg(zeroCopySubmits).arg(copySubmits);
+                _performanceStats->recordEvent(PerformanceStats::EventType::AsyncIOConfig, 0, true, metadata);
+            });
+    connect(_thread, &DownloadThread::eventAsyncIOTiming,
+            this, [this](quint32 totalMs, quint64 bytesWritten, quint32 writeCount){
+                QString metadata = QString("wallClockMs: %1; bytesWritten: %2 MB; writeCount: %3")
+                    .arg(totalMs).arg(bytesWritten / (1024*1024)).arg(writeCount);
+                _performanceStats->recordTransferEvent(
+                    PerformanceStats::EventType::AsyncIOTiming,
+                    totalMs, bytesWritten, true, metadata);
+            });
+    
+    // Forward bottleneck state to QML for UI feedback
+    connect(_thread, &DownloadThread::bottleneckStateChanged,
+            this, [this](DownloadThread::BottleneckState state, quint32 throughputKBps){
+                emit bottleneckStatusChanged(
+                    DownloadThread::bottleneckStatusText(state), throughputKBps);
+            });
+
+    _thread->setVerifyEnabled(_verifyEnabled);
+    if (_ejectEnabled)
+        _thread->setEjectEnabled(*_ejectEnabled);
+    // Single source of truth for the User-Agent: CurlNetworkConfig (also used by
+    // all the libcurl fetch paths via applyCurlSettings) so it can never drift.
+    _thread->setUserAgent(CurlNetworkConfig::instance().userAgent());
+    qDebug() << "configureWriteThread: passing to thread - initFormat:" << _initFormat << "cloudinit empty:" << _cloudinit.isEmpty() << "cloudinitNetwork empty:" << _cloudinitNetwork.isEmpty();
+    _thread->setImageCustomisation(_config, _cmdline, _firstrun, _cloudinit, _cloudinitNetwork, _initFormat, _advancedOptions);
+    
+    // Pass debug options to the thread
+    _thread->setDebugDirectIO(_debugDirectIO);
+    _thread->setDebugPeriodicSync(_debugPeriodicSync);
+    _thread->setDebugVerboseLogging(_debugVerboseLogging);
+    // Disable async I/O if forced to sync mode (due to previous recovery)
+    _thread->setDebugAsyncIO(_debugAsyncIO && !_forceSyncMode);
+    if (_forceSyncMode) {
+        qDebug() << "Compatibility mode active - using synchronous I/O";
+    }
+    _thread->setDebugAsyncQueueDepth(_debugAsyncQueueDepth);
+    _thread->setDebugIPv4Only(_debugIPv4Only);
+    _thread->setDebugSkipEndOfDevice(_debugSkipEndOfDevice);
+    _thread->setDebugIgnoreDeviceLimits(_debugIgnoreDeviceLimits);
+}
+
+// Which kind of write this is going to be.
+//
+// Extracted from the head of startWrite() so the precedence can be tested.
+// The order matters and is not obvious: a device already in fastboot mode
+// takes the fastboot path even when the erase sentinel is the selected
+// source, because erasing a Compute Module means talking to it over USB
+// rather than writing a partition table to a block device.
+ImageWriter::WritePath ImageWriter::choosePath() const
+{
+    if (_isFastbootDevice)
+        return WritePath::FastbootDevice;
+    if (_isRpibootDevice)
+        return WritePath::RpibootDevice;
+    if (_src.toString() == QStringLiteral("internal://format"))
+        return WritePath::Erase;
+    return WritePath::Normal;
+}
+
+// Why a local source cannot be written, or an empty string if it can.
+//
+// Two callers ask this: startWrite(), and the continuation that resumes
+// after cache verification. They had a copy each, and the copies had already
+// drifted -- the empty-file case was added to one and not the other. One
+// definition means the next check added lands on both paths.
+QString ImageWriter::_localSourceError(const QString &localPath) const
+{
+    const QFileInfo fi(localPath);
+
+    if (!fi.exists())
+        return tr("Source file not found: %1").arg(localPath);
+    // Ahead of canReadFile(), whose Windows probe opens the file: anything
+    // but a regular file is refused before that open.
+    if (!fi.isFile())
+        return tr("Source is not a regular file: %1").arg(localPath);
+    if (!PlatformQuirks::canReadFile(localPath))
+        return tr("Source file is not readable: %1").arg(localPath);
+    if (fi.size() == 0)
+    {
+        // An interrupted copy or a failed download saved to disk. It passes
+        // the capacity check, extracts to nothing, and the write finishes
+        // reporting success -- leaving the user with a card they believe is
+        // imaged and no indication otherwise.
+        return tr("Source file is empty: %1").arg(localPath);
+    }
+
+    return QString();
+}
+
 void ImageWriter::startWrite()
 {
+    // Refuse re-entry while a write is already in progress.  The deferred-watchdog
+    // fix (#1511) prevents false stall timeouts during macOS auth, so users should
+    // no longer reach this path.  The guard remains as defence-in-depth. (#1511)
+    if (_writeState == WriteState::Preparing || _writeState == WriteState::Writing ||
+        _writeState == WriteState::Verifying || _writeState == WriteState::Finalizing ||
+        _writeState == WriteState::Cancelling) {
+        qDebug() << "startWrite: ignoring — write already in progress, state:" << _writeState;
+        return;
+    }
+
+    // Clean up the previous write's thread, which is routinely still running:
+    // the exit paths cannot have collected it yet.
+    if (_thread) {
+        // Cut it off before letting go. deleteLater() only schedules the
+        // deletion, so without this the previous write's queued signals are
+        // still delivered afterwards -- finished(), but equally a late
+        // success() or error() -- and get answered as though they belonged
+        // to the write now starting.
+        disconnect(_thread, nullptr, this, nullptr);
+        // success() is emitted from inside run(), so a caller acting on it is
+        // ahead of the thread ending: with eject on, run() still has a 500 ms
+        // sleep and the eject itself to go. Deleting a running QThread is
+        // fatal, so let it delete itself once it finishes. The direct call
+        // stays for a thread that has already finished, whose finished() has
+        // fired and will not fire again; twice is harmless, never is a leak.
+        connect(_thread, &QThread::finished, _thread, &QObject::deleteLater);
+        if (_thread->isFinished())
+            _thread->deleteLater();
+        _thread = nullptr;
+    }
+
+    // Same for the rpiboot thread — if a previous attempt finished or was
+    // cancelled, the handler sets _rpibootThread = nullptr via deleteLater(),
+    // but the deletion may still be pending in the event queue.
+    if (_rpibootThread) {
+        if (_rpibootThread->isRunning()) {
+            _rpibootThread->cancel();
+            _rpibootThread->wait(5000);
+        }
+        delete _rpibootThread;
+        _rpibootThread = nullptr;
+    }
+
+    // Same for the fastboot flash thread.
+    if (_fastbootFlashThread) {
+        if (_fastbootFlashThread->isRunning()) {
+            _fastbootFlashThread->cancel();
+            _fastbootFlashThread->wait(5000);
+        }
+        delete _fastbootFlashThread;
+        _fastbootFlashThread = nullptr;
+    }
+
     if (!readyToWrite())
     {
         // Provide a user-visible error rather than silently returning, so the UI can recover
@@ -591,9 +1765,91 @@ void ImageWriter::startWrite()
         return;
     }
 
-    setWriteState(WriteState::Preparing);
+    // The wizard keeps the user from getting here, but "write another", the
+    // sidebar and a replayed write all reach this point by other routes.
+    if (imageRequiresUser() && !_customisationCreatesUser)
+    {
+        emit error(tr("Cannot start write. %1 needs a user account: set a username and password in the customisation settings.").arg(_osName));
+        return;
+    }
 
-    if (_src.toString() == "internal://format")
+    if (imageRequiresEula() && !isEulaAccepted())
+    {
+        emit error(tr("Cannot start write. The licence for %1 has not been accepted.").arg(_osName));
+        return;
+    }
+
+    setWriteState(WriteState::Preparing);
+    setEjectState(EjectState::EjectIdle);
+    _usbDriverMissing = false;
+
+    if (choosePath() == WritePath::FastbootDevice)
+    {
+        // Already in fastboot mode — go directly to flash
+        emit preparationStatusUpdate(tr("Starting fastboot flash..."));
+        _fastbootFlashThread = new FastbootFlashThread(
+            _fastbootId, _fastbootBlockDevice, _src, _downloadLen, _extrLen, _expectedHash, this);
+        _configureAndStartFastbootFlash();
+        return;
+    }
+
+    if (choosePath() == WritePath::RpibootDevice)
+    {
+        emit preparationStatusUpdate(tr("Preparing device for imaging..."));
+
+        // Parse the rpiboot device ID to extract USB bus/address/port info
+        RpibootThread::DeviceInfo devInfo;
+
+        // rpiboot://bus:addr:port.path:pid -- see rpiboot_types.h
+        const rpiboot::DeviceUri parsed =
+            rpiboot::parseDeviceUri(_rpibootDeviceId.toStdString());
+        devInfo.busNumber = parsed.busNumber;
+        devInfo.deviceAddress = parsed.deviceAddress;
+        devInfo.portPath = parsed.portPath;
+        // Absent or unrecognised, the generation stays at DeviceInfo's own
+        // default of BCM2711, which is what this did before.
+        if (parsed.chipGeneration)
+            devInfo.chipGeneration = *parsed.chipGeneration;
+
+        _rpibootThread = new RpibootThread(devInfo, _rpibootSideloadMode, this);
+        if (!_debugCustomFastbootGadget.isEmpty())
+            _rpibootThread->setCustomFastbootGadget(_debugCustomFastbootGadget);
+        if (_debugSignFastbootGadget) {
+            QString rsaKey = _settings.value("secureboot_rsa_key").toString();
+            if (rsaKey.isEmpty()) {
+                qWarning() << "Debug: Re-provisioning requested, but no secure boot RSA key is configured; signing will be skipped";
+            } else {
+                _rpibootThread->setSignFastbootGadgetKey(rsaKey);
+            }
+            _rpibootThread->setReprovisionDevice(true);
+        }
+
+        // After sideload, start FastbootFlashThread
+        connect(_rpibootThread, &RpibootThread::fastbootDeviceReady, this, &ImageWriter::onRpibootFastbootReady);
+
+        connect(_rpibootThread, &RpibootThread::usbDriverMissing, this, [this]() { _usbDriverMissing = true; });
+        connect(_rpibootThread, &RpibootThread::error, this, &ImageWriter::onRpibootError);
+        connect(_rpibootThread, &RpibootThread::preparationStatusUpdate, this, &ImageWriter::onPreparationStatusUpdate);
+
+        // Wire rpiboot timing events to PerformanceStats
+        connect(_rpibootThread, &RpibootThread::eventFirmwareSetup,
+                this, [this](quint32 ms, bool ok, QString meta){
+                    _performanceStats->recordEvent(PerformanceStats::EventType::RpibootFirmwareSetup, ms, ok, meta);
+                });
+        connect(_rpibootThread, &RpibootThread::eventRpibootProtocol,
+                this, [this](quint32 ms, bool ok, QString meta){
+                    _performanceStats->recordEvent(PerformanceStats::EventType::RpibootProtocol, ms, ok, meta);
+                });
+        connect(_rpibootThread, &RpibootThread::eventFastbootWait,
+                this, [this](quint32 ms, bool ok){
+                    _performanceStats->recordEvent(PerformanceStats::EventType::RpibootFastbootWait, ms, ok);
+                });
+
+        _rpibootThread->start();
+        return;
+    }
+
+    if (choosePath() == WritePath::Erase)
     {
         // For formatting operations, skip all cache operations since we don't need cached files
         qDebug() << "Starting format operation - skipping cache operations";
@@ -610,47 +1866,16 @@ void ImageWriter::startWrite()
     }
 
     QByteArray urlstr = _src.toString(_src.FullyEncoded).toLatin1();
-    QString lowercaseurl = urlstr.toLower();
-    const bool compressed = lowercaseurl.endsWith(".zip") ||
-                            lowercaseurl.endsWith(".xz") ||
-                            lowercaseurl.endsWith(".bz2") ||
-                            lowercaseurl.endsWith(".gz") ||
-                            lowercaseurl.endsWith(".7z") ||
-                            lowercaseurl.endsWith(".zst") ||
-                            lowercaseurl.endsWith(".cache");
 
     // Proactive validation for local sources before spawning threads
     if (_src.isLocalFile())
     {
-        const QString localPath = _src.toLocalFile();
-        QFileInfo localFi(localPath);
-        if (!localFi.exists())
+        const QString err = _localSourceError(_src.toLocalFile());
+        if (!err.isEmpty())
         {
-            onError(tr("Source file not found: %1").arg(localPath));
+            onError(err);
             return;
         }
-        if (!localFi.isFile())
-        {
-            onError(tr("Source is not a regular file: %1").arg(localPath));
-            return;
-        }
-        if (!localFi.isReadable())
-        {
-            onError(tr("Source file is not readable: %1").arg(localPath));
-            return;
-        }
-    }
-
-    if (!_extrLen && _src.isLocalFile())
-    {
-        if (!compressed)
-            _extrLen = _downloadLen;
-        else if (lowercaseurl.endsWith(".xz"))
-            _parseXZFile();
-        else if (lowercaseurl.endsWith(".gz"))
-            _parseGzFile();
-        else
-            _parseCompressedFile();
     }
 
     if (_devLen && _extrLen > _devLen)
@@ -663,10 +1888,7 @@ void ImageWriter::startWrite()
 
     if (_extrLen && !_multipleFilesInZip && _extrLen % 512 != 0)
     {
-        emit error(tr("Input file is not a valid disk image.\n\n"
-                      "File size %1 bytes is not a multiple of 512 bytes.")
-                   .arg(_extrLen));
-        return;
+        qDebug() << "Image size" << _extrLen << "is not a multiple of 512 bytes. The last sector will be zero-padded.";
     }
 
     // Start performance stats session early so cache lookup is captured
@@ -806,14 +2028,15 @@ void ImageWriter::startWrite()
     try {
         if (QUrl(urlstr).isLocalFile())
         {
-            _thread = new LocalFileExtractThread(urlstr, writeDevicePath.toLatin1(), _expectedHash, this);
+            _thread = createLocalFileThread(urlstr, writeDevicePath.toLatin1(), _expectedHash);
         }
         else
         {
-            _thread = new DownloadExtractThread(urlstr, writeDevicePath.toLatin1(), _expectedHash, this);
-            if (_repo.toString() == OSLIST_URL)
+            _thread = createDownloadThread(urlstr, writeDevicePath.toLatin1(), _expectedHash);
+            const QByteArray endpoint = telemetryEndpoint();
+            if (_repo.toString() == OSLIST_URL && !endpoint.isEmpty())
             {
-                DownloadStatsTelemetry *tele = new DownloadStatsTelemetry(urlstr, _parentCategory.toLatin1(), _osName.toLatin1(), isEmbeddedMode(), _currentLangcode, this);
+                DownloadStatsTelemetry *tele = new DownloadStatsTelemetry(urlstr, _parentCategory.toLatin1(), _osName.toLatin1(), isEmbeddedMode(), _currentLangcode, this, endpoint);
                 connect(tele, SIGNAL(finished()), tele, SLOT(deleteLater()));
                 tele->start();
             }
@@ -822,395 +2045,99 @@ void ImageWriter::startWrite()
         // Memory allocation failed during thread/buffer creation
         qDebug() << "Memory allocation failed during write setup:" << e.what();
         
-        // Log the failure to performance stats
-        _performanceStats->recordEvent(
-            PerformanceStats::EventType::MemoryAllocationFailure,
-            0,  // No duration - immediate failure
-            false,
-            QString("Failed to allocate memory for write operation: %1").arg(e.what())
-        );
-        
-        // Provide a clear, actionable error message to the user
-        QString errorMsg = tr("Failed to start write operation: insufficient memory.\n\n"
-                              "The system does not have enough available memory to perform this operation. "
-                              "Try closing other applications to free up memory, then try again.\n\n"
-                              "Technical details: %1").arg(e.what());
-        
-        setWriteState(WriteState::Failed);
-        _performanceStats->endSession(false, "Memory allocation failure");
-        emit error(errorMsg);
+        // Both of these were written out again here, identically to the
+        // handlers below. _localSourceError has the same note: two copies of
+        // a message drift, and the one that gets the next fix is whichever
+        // the author happened to be looking at.
+        _handleMemoryAllocationFailure(e.what());
         return;
     } catch (const std::exception& e) {
-        // Other exception during thread creation
-        qDebug() << "Exception during write setup:" << e.what();
-        
-        _performanceStats->recordEvent(
-            PerformanceStats::EventType::MemoryAllocationFailure,
-            0,
-            false,
-            QString("Exception during write setup: %1").arg(e.what())
-        );
-        
-        setWriteState(WriteState::Failed);
-        _performanceStats->endSession(false, QString("Setup exception: %1").arg(e.what()));
-        emit error(tr("Failed to start write operation: %1").arg(e.what()));
+        _handleSetupException(e.what());
         return;
     }
 
-    // Set the extract size for accurate write progress (compressed images have larger extracted size)
-    _thread->setExtractTotal(_extrLen > 0 ? _extrLen : _downloadLen);
-
-    connect(_thread, SIGNAL(success()), SLOT(onSuccess()));
-    connect(_thread, SIGNAL(error(QString)), SLOT(onError(QString)));
-    connect(_thread, SIGNAL(finalizing()), SLOT(onFinalizing()));
-    connect(_thread, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
-    // Ensure cleanup of thread pointer on finish in all paths
-    connect(_thread, &QThread::finished, this, [this]() {
-        if (_thread)
-        {
-            _thread->deleteLater();
-            _thread = nullptr;
-        }
-    });
-
-    // Connect to progress signals if this is a DownloadExtractThread
-    DownloadExtractThread *downloadThread = qobject_cast<DownloadExtractThread*>(_thread);
-    if (downloadThread) {
-        connect(downloadThread, &DownloadExtractThread::downloadProgressChanged,
-                this, &ImageWriter::downloadProgress);
-        connect(downloadThread, &DownloadExtractThread::writeProgressChanged,
-                this, &ImageWriter::writeProgress);
-        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
-                this, &ImageWriter::verifyProgress);
-        
-        // Connect async write progress signal for event-driven UI updates during WaitForPendingWrites
-        // This signal is emitted from IOCP completion callbacks, providing real-time progress
-        connect(downloadThread, &DownloadThread::asyncWriteProgress,
-                this, &ImageWriter::writeProgress, Qt::QueuedConnection);
-        
-        // Capture progress for performance stats (lightweight - just stores raw samples)
-        connect(downloadThread, &DownloadExtractThread::downloadProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordDownloadProgress(now, total);
-                });
-        connect(downloadThread, &DownloadExtractThread::decompressProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordDecompressProgress(now, total);
-                });
-        connect(downloadThread, &DownloadExtractThread::writeProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordWriteProgress(now, total);
-                });
-        connect(downloadThread, &DownloadThread::asyncWriteProgress,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordWriteProgress(now, total);
-                }, Qt::QueuedConnection);
-        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordVerifyProgress(now, total);
-                });
-        
-        // Also transition state to Verifying when verify progress first arrives
-        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
-                this, [this](quint64 /*now*/, quint64 /*total*/){
-                    if (_writeState != WriteState::Verifying && _writeState != WriteState::Finalizing && _writeState != WriteState::Succeeded)
-                        setWriteState(WriteState::Verifying);
-                });
-        
-        // Capture ring buffer stall events for time-series correlation
-        connect(downloadThread, &DownloadExtractThread::eventRingBufferStats,
-                this, [this](qint64 timestampMs, quint32 durationMs, QString metadata){
-                    // Record as an event with explicit startMs from the stall timestamp
-                    PerformanceStats::TimedEvent event;
-                    event.type = PerformanceStats::EventType::RingBufferStarvation;
-                    event.startMs = static_cast<uint32_t>(timestampMs);
-                    event.durationMs = durationMs;
-                    event.metadata = metadata;
-                    event.success = true;
-                    event.bytesTransferred = 0;
-                    _performanceStats->addEvent(event);
-                });
-        
-        // Pipeline timing summary events (emitted at end of extraction)
-        connect(downloadThread, &DownloadExtractThread::eventPipelineDecompressionTime,
-                this, [this](quint32 totalMs, quint64 bytesDecompressed){
-                    _performanceStats->recordTransferEvent(
-                        PerformanceStats::EventType::PipelineDecompressionTime,
-                        totalMs, bytesDecompressed, true,
-                        QString("bytes: %1 MB").arg(bytesDecompressed / (1024*1024)));
-                });
-        connect(downloadThread, &DownloadExtractThread::eventPipelineRingBufferWaitTime,
-                this, [this](quint32 totalMs, quint64 bytesRead){
-                    _performanceStats->recordTransferEvent(
-                        PerformanceStats::EventType::PipelineRingBufferWaitTime,
-                        totalMs, bytesRead, true,
-                        QString("bytes: %1 MB").arg(bytesRead / (1024*1024)));
-                });
-        connect(downloadThread, &DownloadExtractThread::eventWriteRingBufferStats,
-                this, [this](quint64 producerStalls, quint64 consumerStalls, 
-                             quint64 producerWaitMs, quint64 consumerWaitMs){
-                    QString metadata = QString("producer_stalls: %1 (%2 ms); consumer_stalls: %3 (%4 ms)")
-                        .arg(producerStalls).arg(producerWaitMs)
-                        .arg(consumerStalls).arg(consumerWaitMs);
-                    // Use combined wait time as duration for the event
-                    quint32 totalWaitMs = static_cast<quint32>(producerWaitMs + consumerWaitMs);
-                    _performanceStats->recordEvent(
-                        PerformanceStats::EventType::WriteRingBufferStats,
-                        totalWaitMs, true, metadata);
-                });
-    }
-    
-    // Connect performance event signals from DownloadThread
-    connect(_thread, &DownloadThread::eventDriveUnmount,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveUnmount, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveUnmountVolumes,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveUnmountVolumes, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveDiskClean,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveDiskClean, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveRescan,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveRescan, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveOpen,
-            this, [this](quint32 durationMs, bool success, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveOpen, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventDriveAuthorization,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveAuthorization, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveMbrZeroing,
-            this, [this](quint32 durationMs, bool success, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveMbrZeroing, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventDirectIOAttempt,
-            this, [this](bool attempted, bool succeeded, bool currentlyEnabled, int errorCode, QString errorMessage){
-                QString metadata = QString("attempted: %1; succeeded: %2; currently_enabled: %3; error_code: %4; error: %5")
-                    .arg(attempted ? "yes" : "no")
-                    .arg(succeeded ? "yes" : "no")
-                    .arg(currentlyEnabled ? "yes" : "no")
-                    .arg(errorCode)
-                    .arg(errorMessage.isEmpty() ? "none" : errorMessage);
-                _performanceStats->recordEvent(PerformanceStats::EventType::DirectIOAttempt, 0, currentlyEnabled, metadata);
-                // Update systemInfo with actual direct I/O state now that we know it
-                _performanceStats->updateDirectIOEnabled(currentlyEnabled);
-            });
-    connect(_thread, &DownloadThread::eventCustomisation,
-            this, [this](quint32 durationMs, bool success, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::Customisation, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventFinalSync,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::FinalSync, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventVerify,
-            this, [this](quint32 durationMs, bool success, QByteArray writeHash, QByteArray verifyHash){
-                QString metadata = QString("Post-write verification; writeHash: %1; verifyHash: %2")
-                    .arg(QString::fromLatin1(writeHash), QString::fromLatin1(verifyHash));
-                _performanceStats->recordEvent(PerformanceStats::EventType::HashComputation, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventPeriodicSync,
-            this, [this](quint32 durationMs, bool success, quint64 bytesWritten){
-                QString metadata = QString("at %1 MB").arg(bytesWritten / (1024 * 1024));
-                _performanceStats->recordEvent(PerformanceStats::EventType::PeriodicSync, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventImageExtraction,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::ImageExtraction, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventPartitionTableWrite,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::PartitionTableWrite, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventFatPartitionSetup,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::FatPartitionSetup, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDeviceClose,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DeviceClose, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDeviceIOTimeout,
-            this, [this](quint32 pendingWrites, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DeviceIOTimeout, 
-                    30000, false, QString("pending=%1; %2").arg(pendingWrites).arg(metadata));
-            });
-    connect(_thread, &DownloadThread::eventQueueDepthReduction,
-            this, [this](int oldDepth, int newDepth, int pendingWrites){
-                _performanceStats->recordEvent(PerformanceStats::EventType::QueueDepthReduction, 0, true,
-                    QString("depth=%1->%2; pending=%3").arg(oldDepth).arg(newDepth).arg(pendingWrites));
-            });
-    connect(_thread, &DownloadThread::eventDrainAndHotSwap,
-            this, [this](quint32 durationMs, int pendingBefore, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DrainAndHotSwap, durationMs, success,
-                    QString("pending=%1").arg(pendingBefore));
-            });
-    connect(_thread, &DownloadThread::syncFallbackActivated,
-            this, [this](QString reason){
-                _performanceStats->recordEvent(PerformanceStats::EventType::SyncFallbackActivated, 0, true, reason);
-                emit operationWarning(reason);
-            });
-    connect(_thread, &DownloadThread::requestWriteRestart,
-            this, &ImageWriter::restartWrite);
-    connect(_thread, &DownloadThread::eventNetworkRetry,
-            this, [this](quint32 sleepMs, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::NetworkRetry, sleepMs, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventNetworkConnectionStats,
-            this, [this](QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::NetworkConnectionStats, 0, true, metadata);
-            });
-    
-    // Write timing breakdown signals (for detailed hypothesis testing)
-    connect(_thread, &DownloadThread::eventWriteTimingBreakdown,
-            this, [this](quint32 totalWriteOps, quint64 totalSyscallMs, quint64 totalPreHashWaitMs,
-                         quint64 totalPostHashWaitMs, quint64 totalSyncMs, quint32 syncCount){
-                QString metadata = QString("writeOps: %1; syscallMs: %2; preHashWaitMs: %3; postHashWaitMs: %4; syncMs: %5; syncCount: %6")
-                    .arg(totalWriteOps).arg(totalSyscallMs).arg(totalPreHashWaitMs)
-                    .arg(totalPostHashWaitMs).arg(totalSyncMs).arg(syncCount);
-                // Use total time (syscall + hash waits) as duration
-                quint32 totalMs = static_cast<quint32>(totalSyscallMs + totalPreHashWaitMs + totalPostHashWaitMs);
-                _performanceStats->recordEvent(PerformanceStats::EventType::WriteTimingBreakdown, totalMs, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventWriteSizeDistribution,
-            this, [this](quint32 minSizeKB, quint32 maxSizeKB, quint32 avgSizeKB, quint64 totalBytes, quint32 writeCount){
-                QString metadata = QString("minKB: %1; maxKB: %2; avgKB: %3; totalBytes: %4; count: %5")
-                    .arg(minSizeKB).arg(maxSizeKB).arg(avgSizeKB).arg(totalBytes).arg(writeCount);
-                _performanceStats->recordEvent(PerformanceStats::EventType::WriteSizeDistribution, 0, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventWriteAfterSyncImpact,
-            this, [this](quint32 avgThroughputBeforeSyncKBps, quint32 avgThroughputAfterSyncKBps, quint32 sampleCount){
-                QString metadata = QString("beforeSyncKBps: %1; afterSyncKBps: %2; samples: %3")
-                    .arg(avgThroughputBeforeSyncKBps).arg(avgThroughputAfterSyncKBps).arg(sampleCount);
-                // Calculate the impact percentage (positive = degradation after sync)
-                int impactPercent = 0;
-                if (avgThroughputBeforeSyncKBps > 0) {
-                    impactPercent = static_cast<int>(100 * (static_cast<int>(avgThroughputBeforeSyncKBps) - static_cast<int>(avgThroughputAfterSyncKBps)) / static_cast<int>(avgThroughputBeforeSyncKBps));
-                }
-                metadata += QString("; impactPercent: %1").arg(impactPercent);
-                _performanceStats->recordEvent(PerformanceStats::EventType::WriteAfterSyncImpact, 0, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventAsyncIOConfig,
-            this, [this](bool enabled, bool supported, int queueDepth, quint32 pendingAtEnd){
-                QString metadata = QString("enabled: %1; supported: %2; queueDepth: %3; pendingAtEnd: %4")
-                    .arg(enabled).arg(supported).arg(queueDepth).arg(pendingAtEnd);
-                _performanceStats->recordEvent(PerformanceStats::EventType::AsyncIOConfig, 0, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventAsyncIOTiming,
-            this, [this](quint32 totalMs, quint64 bytesWritten, quint32 writeCount){
-                QString metadata = QString("wallClockMs: %1; bytesWritten: %2 MB; writeCount: %3")
-                    .arg(totalMs).arg(bytesWritten / (1024*1024)).arg(writeCount);
-                _performanceStats->recordTransferEvent(
-                    PerformanceStats::EventType::AsyncIOTiming,
-                    totalMs, bytesWritten, true, metadata);
-            });
-    
-    // Forward bottleneck state to QML for UI feedback
-    connect(_thread, &DownloadThread::bottleneckStateChanged,
-            this, [this](DownloadThread::BottleneckState state, quint32 throughputKBps){
-                QString statusText;
-                switch (state) {
-                    case DownloadThread::BottleneckState::None:
-                        statusText = "";
-                        break;
-                    case DownloadThread::BottleneckState::Network:
-                        statusText = tr("Limited by download speed");
-                        break;
-                    case DownloadThread::BottleneckState::Decompression:
-                        statusText = tr("Limited by decompression speed");
-                        break;
-                    case DownloadThread::BottleneckState::Storage:
-                        statusText = tr("Limited by storage device speed");
-                        break;
-                    case DownloadThread::BottleneckState::Verifying:
-                        statusText = tr("Verifying written data");
-                        break;
-                }
-                emit bottleneckStatusChanged(statusText, throughputKBps);
-            });
-
-    _thread->setVerifyEnabled(_verifyEnabled);
-    _thread->setUserAgent(QString("Mozilla/5.0 rpi-imager/%1").arg(staticVersion()).toUtf8());
-    qDebug() << "startWrite: Passing to thread - initFormat:" << _initFormat << "cloudinit empty:" << _cloudinit.isEmpty() << "cloudinitNetwork empty:" << _cloudinitNetwork.isEmpty();
-    _thread->setImageCustomisation(_config, _cmdline, _firstrun, _cloudinit, _cloudinitNetwork, _initFormat, _advancedOptions);
-    
-    // Pass debug options to the thread
-    _thread->setDebugDirectIO(_debugDirectIO);
-    _thread->setDebugPeriodicSync(_debugPeriodicSync);
-    _thread->setDebugVerboseLogging(_debugVerboseLogging);
-    // Disable async I/O if forced to sync mode (due to previous recovery)
-    _thread->setDebugAsyncIO(_debugAsyncIO && !_forceSyncMode);
-    if (_forceSyncMode) {
-        qDebug() << "Compatibility mode active - using synchronous I/O";
-    }
-    _thread->setDebugAsyncQueueDepth(_debugAsyncQueueDepth);
-    _thread->setDebugIPv4Only(_debugIPv4Only);
-    _thread->setDebugSkipEndOfDevice(_debugSkipEndOfDevice);
+    _configureWriteThread();
 
     // Only set up cache operations for remote downloads, not when using cached files as source
     if (!_expectedHash.isEmpty() && !QUrl(urlstr).isLocalFile())
     {
-        // Use CacheManager to setup cache for download
-        QString cacheFilePath;
-        if (_cacheManager->setupCacheForDownload(_expectedHash, _downloadLen, cacheFilePath))
-        {
-            qDebug() << "Setting up cache file for download:" << cacheFilePath;
-            _thread->setCacheFile(cacheFilePath, _downloadLen);
-            // Connect to CacheManager for cache updates (extract uncompressed hash from signal)
-            connect(_thread, &DownloadThread::cacheFileHashUpdated,
-                    this, [this](const QByteArray& cacheFileHash, const QByteArray& imageHash) {
-                        qDebug() << "DownloadThread cache update - cacheFileHash:" << cacheFileHash << "imageHash:" << imageHash;
-                        // Update cache with both uncompressed hash (imageHash) and compressed hash (cacheFileHash)
-                        _cacheManager->updateCacheFile(imageHash, cacheFileHash);
-                    });
-        }
-        else
-        {
-            qDebug() << "Cache setup failed or disabled - proceeding without caching";
-        }
+        _attachDownloadCache();
     }
     else if (!_expectedHash.isEmpty() && QUrl(urlstr).isLocalFile())
     {
         qDebug() << "Using cached file as source - skipping cache setup";
     }
 
-    if (_multipleFilesInZip)
-    {
-        static_cast<DownloadExtractThread *>(_thread)->enableMultipleFileExtraction();
-        DriveFormatThread *dft = new DriveFormatThread(_dst.toLatin1(), this);
-        connect(dft, SIGNAL(success()), _thread, SLOT(start()));
-        connect(dft, SIGNAL(error(QString)), SLOT(onError(QString)));
-        connect(dft, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
-        connect(dft, &DriveFormatThread::eventDriveFormat,
-                this, [this](quint32 durationMs, bool success){
-                    _performanceStats->recordEvent(PerformanceStats::EventType::DriveFormat, durationMs, success);
-                });
-        dft->start();
-        setWriteState(WriteState::Writing);
-    }
-    else
-    {
-        _thread->start();
-        setWriteState(WriteState::Writing);
-    }
-
-    startProgressPolling();
+    _startConfiguredWrite();
 }
 
 // Cache file update methods removed - now handled by connecting DownloadThread directly to CacheManager
 
 /* Cancel write - for user-initiated cancellation only */
+void ImageWriter::_emitCancelled()
+{
+    // Which of the two the UI hears decides what the user is told: that they
+    // cancelled, or that the card was taken out from under the write. The
+    // reason is cleared either way -- left set, the next write the user
+    // cancels themselves would be reported as a card removal, on a card
+    // sitting right there.
+    if (_cancelledDueToDeviceRemoval) {
+        _cancelledDueToDeviceRemoval = false;
+        emit writeCancelledDueToDeviceRemoval();
+    } else {
+        emit cancelled();
+    }
+}
+
+DownloadExtractThread *ImageWriter::createLocalFileThread(const QByteArray &url,
+                                                          const QByteArray &dst,
+                                                          const QByteArray &expectedHash)
+{
+    return new LocalFileExtractThread(url, dst, expectedHash, this);
+}
+
+DownloadExtractThread *ImageWriter::createDownloadThread(const QByteArray &url,
+                                                         const QByteArray &dst,
+                                                         const QByteArray &expectedHash)
+{
+    return new DownloadExtractThread(url, dst, expectedHash, this);
+}
+
 void ImageWriter::cancelWrite()
 {
+    setWriteState(WriteState::Cancelling);
+
     if (_waitingForCacheVerification)
     {
         skipCacheVerification();
+        return;
+    }
+
+    if (_rpibootThread)
+    {
+        _rpibootThread->cancel();
+        connect(_rpibootThread, &QThread::finished, this, [this]() {
+            if (_rpibootThread) {
+                _rpibootThread->deleteLater();
+                _rpibootThread = nullptr;
+            }
+            setWriteState(WriteState::Cancelled);
+            _emitCancelled();
+        });
+        return;
+    }
+
+    if (_fastbootFlashThread)
+    {
+        _fastbootFlashThread->cancel();
+        connect(_fastbootFlashThread, &QThread::finished, this, [this]() {
+            if (_fastbootFlashThread) {
+                _fastbootFlashThread->deleteLater();
+                _fastbootFlashThread = nullptr;
+            }
+            setWriteState(WriteState::Cancelled);
+            _emitCancelled();
+        });
         return;
     }
 
@@ -1222,7 +2149,14 @@ void ImageWriter::cancelWrite()
 
     if (!_thread || !_thread->isRunning())
     {
-        emit cancelled();
+        // Nothing is running, so no thread will ever finish and call
+        // onCancelled() to move the state on. Without this the state stays
+        // at Cancelling for good, and startWrite()'s re-entry guard -- which
+        // rejects Cancelling -- then silently ignores every write from here
+        // on: no error, no progress, nothing on screen. Reached whenever
+        // Cancel lands after the write has already finished.
+        setWriteState(WriteState::Cancelled);
+        _emitCancelled();
     }
 }
 
@@ -1268,7 +2202,8 @@ void ImageWriter::skipCacheVerification()
 void ImageWriter::onCancelled()
 {
     setWriteState(WriteState::Cancelled);
-    
+    stopProgressPolling();
+
     // Clean up thread
     QObject *senderObj = sender();
     if (senderObj) {
@@ -1282,13 +2217,7 @@ void ImageWriter::onCancelled()
     // End performance stats session
     _performanceStats->endSession(false, _cancelledDueToDeviceRemoval ? "Device removed" : "Cancelled by user");
 
-    // If cancellation was due to device removal, emit a dedicated signal
-    if (_cancelledDueToDeviceRemoval) {
-        _cancelledDueToDeviceRemoval = false;
-        emit writeCancelledDueToDeviceRemoval();
-    } else {
-        emit cancelled();
-    }
+    _emitCancelled();
 }
 
 /* Return true if url is in our local disk cache */
@@ -1317,12 +2246,56 @@ quint64 ImageWriter::getSelectedSourceSize()
     return 0;
 }
 
+namespace {
+
+/* Digits in whatever numbering system the locale uses.
+ *
+ * Only the digits are mapped. A fractional part is positional, so it must
+ * never take the group separator QLocale::toString() would add, and its
+ * leading zeros have to survive -- 05 is not 5. Numbering systems whose
+ * zero is not a single code unit are left in Latin digits rather than
+ * rendered wrongly.
+ */
+QString localisedDigits(const QLocale &locale, const QString &latinDigits)
+{
+    const QString zero = locale.zeroDigit();
+    if (zero.size() != 1 || zero == QLatin1String("0"))
+        return latinDigits;
+    const char16_t base = zero.at(0).unicode();
+    QString out;
+    out.reserve(latinDigits.size());
+    for (const QChar c : latinDigits)
+        out += QChar(static_cast<char16_t>(base + (c.unicode() - u'0')));
+    return out;
+}
+
+} // namespace
+
 QString ImageWriter::formatSize(quint64 bytes, int decimals)
 {
-    const quint64 KB = 1024ULL;
-    const quint64 MB = KB * 1024ULL;
-    const quint64 GB = MB * 1024ULL;
-    const quint64 TB = GB * 1024ULL;
+    /* Decimal, because every figure here is read against a number printed
+     * on a card. Dividing by 1024 and labelling it GB is how "requires at
+     * least 7.9 GB" appeared over a card sold as 8 GB -- long reported as
+     * the warning quoting a size saying the card was big enough. It was
+     * not: 8 GB of card is 8,000,000,000 bytes and the image wanted
+     * 8,482,560,409. Only the units disagreed with the refusal, by about 7%
+     * everywhere. Cards are sold in decimal, so the figures move rather
+     * than the labels.
+     */
+    const quint64 KB = 1000ULL;
+    const quint64 MB = KB * 1000ULL;
+    const quint64 GB = MB * 1000ULL;
+    const quint64 TB = GB * 1000ULL;
+
+    /* The reader's locale decides the digits and the separator between the
+     * whole and fractional parts. Grouping is deliberately switched off: a
+     * unit escalates at a thousand, so the whole part only passes three
+     * digits for terabyte figures no storage reaches, and a separator inside
+     * the number is one more thing for anything reading these strings back
+     * to have to handle.
+     */
+    QLocale locale;
+    locale.setNumberOptions(locale.numberOptions() | QLocale::OmitGroupSeparator);
 
     quint64 unit = 1;
     QString unitStr = tr("B");
@@ -1331,15 +2304,25 @@ QString ImageWriter::formatSize(quint64 bytes, int decimals)
     else if (bytes >= MB) { unit = MB; unitStr = tr("MB"); }
     else if (bytes >= KB) { unit = KB; unitStr = tr("KB"); }
 
-    // Integer rounding using quotient/remainder, avoiding floating point
-    if (decimals <= 0) {
-        quint64 rounded = (bytes + unit/2) / unit; // round-to-nearest
-        return tr("%1 %2").arg(QString::number(rounded)).arg(unitStr);
+    /* Both halves of the arithmetic below are done in quint64, and the caller
+     * chooses how many digits. Seven is as many as the widest unit leaves
+     * room for in the product; more than that wraps and reads as an ordinary
+     * answer. Well past anything a size is read to.
+     */
+    const int digits = qMin(decimals, 7);
+
+    // Integer rounding using quotient/remainder, avoiding floating point.
+    // Taken from the remainder rather than by adding half a unit to the byte
+    // count, which wraps at the top of the range and renders as 0 TB.
+    if (digits <= 0) {
+        quint64 rounded = bytes / unit;
+        if ((bytes % unit) * 2 >= unit)
+            ++rounded;
+        return tr("%1 %2").arg(locale.toString(qulonglong(rounded)), unitStr);
     }
 
-    // Compute with 'decimals' fractional digits without overflow
     quint64 scale = 1;
-    for (int i = 0; i < decimals; ++i) scale *= 10ULL; // small decimals (e.g., 1) expected
+    for (int i = 0; i < digits; ++i) scale *= 10ULL;
 
     quint64 q = bytes / unit;
     quint64 r = bytes % unit;
@@ -1352,14 +2335,22 @@ QString ImageWriter::formatSize(quint64 bytes, int decimals)
     }
 
     if (fracScaled == 0) {
-        return tr("%1 %2").arg(QString::number(q)).arg(unitStr);
+        return tr("%1 %2").arg(locale.toString(qulonglong(q)), unitStr);
     }
 
     QString fracStr = QString::number(fracScaled);
-    if (fracStr.length() < decimals) {
-        fracStr = QString(decimals - fracStr.length(), QChar('0')) + fracStr;
+    if (fracStr.length() < digits) {
+        fracStr = QString(digits - fracStr.length(), QChar('0')) + fracStr;
     }
-    return tr("%1.%2 %3").arg(QString::number(q), fracStr, unitStr);
+    /* Assembled rather than translated: the separator between the whole and
+     * fractional parts belongs to the reader's locale, not to the string
+     * catalogue. A German reader is shown 1,5 GB where an English one is
+     * shown 1.5 GB, and each reads the figure their language writes.
+     */
+    const QString number = locale.toString(qulonglong(q))
+                           + locale.decimalPoint()
+                           + localisedDigits(locale, fracStr);
+    return tr("%1 %2").arg(number, unitStr);
 }
 
 QString ImageWriter::osListUrlForDisplay() const {
@@ -1370,6 +2361,14 @@ QString ImageWriter::osListUrlForDisplay() const {
 QUrl ImageWriter::osListUrl() const
 {
     return _repo;
+}
+
+QUrl ImageWriter::defaultOsListUrl()
+{
+    const QString override = qEnvironmentVariable("RPI_IMAGER_OSLIST_URL");
+    if (!override.isEmpty())
+        return QUrl(override);
+    return QUrl(QString(OSLIST_URL));
 }
 
 /* Static version - for use without creating an instance */
@@ -1387,14 +2386,30 @@ QString ImageWriter::constantVersion() const
 /* Returns true if version argument is newer than current program */
 bool ImageWriter::isVersionNewer(const QString &version)
 {
-    // Strip 'v' prefix if present - QVersionNumber requires strings to start with a digit
-    QString serverVersion = version.startsWith('v', Qt::CaseInsensitive) ? version.mid(1) : version;
-    QString currentVersion = QString(IMAGER_VERSION_STR);
-    if (currentVersion.startsWith('v', Qt::CaseInsensitive)) {
-        currentVersion = currentVersion.mid(1);
-    }
-    
-    return QVersionNumber::fromString(serverVersion) > QVersionNumber::fromString(currentVersion);
+    return isVersionNewerThan(version, QStringLiteral(IMAGER_VERSION_STR));
+}
+
+bool ImageWriter::isVersionNewerThan(const QString &candidate, const QString &current)
+{
+    struct Parsed { QVersionNumber number; bool prerelease; };
+    const auto parse = [](QString v) {
+        // QVersionNumber wants a digit first.
+        if (v.startsWith('v', Qt::CaseInsensitive))
+            v = v.mid(1);
+        qsizetype suffixAt = 0;
+        const QVersionNumber number = QVersionNumber::fromString(v, &suffixAt);
+        // "-rc1", "-beta2": before the release they number. "-5-gabc" is
+        // after it, as git describe writes a build past a tag.
+        static const QRegularExpression pre(
+            QStringLiteral("^-(rc|beta|alpha)\\d*"),
+            QRegularExpression::CaseInsensitiveOption);
+        return Parsed{number, pre.match(v.mid(suffixAt)).hasMatch()};
+    };
+    const Parsed c = parse(candidate);
+    const Parsed cur = parse(current);
+    if (c.number != cur.number)
+        return c.number > cur.number;
+    return cur.prerelease && !c.prerelease;
 }
 
 void ImageWriter::setCustomOsListUrl(const QUrl &url)
@@ -1414,17 +2429,67 @@ namespace {
         for (auto ositem : parent_list) {
             auto ositemObject = ositem.toObject();
 
-            if (ositemObject.contains("subitems")) {
+            // subitems_url first, because after a refresh an entry can carry
+            // both: the previous contents, kept so the category does not
+            // empty while the new sublist is on its way, and the URL the new
+            // one is coming from. Recursing on the stale contents instead
+            // would leave the arriving sublist with nowhere to land.
+            if (ositemObject.contains("subitems_url")
+                && !ositemObject["subitems_url"].toString().compare(referenceUrl.toString())) {
+                ositemObject.insert("subitems", incomingBody);
+                ositemObject.remove("subitems_url");
+            } else if (ositemObject.contains("subitems")) {
                 // Recurse!
                 ositemObject["subitems"] = findAndInsertJsonResult(ositemObject["subitems"].toArray(), incomingBody, referenceUrl, count + 1);
-            } else if (ositemObject.contains("subitems_url")) {
-                if ( !ositemObject["subitems_url"].toString().compare(referenceUrl.toString())) {
-                    ositemObject.insert("subitems", incomingBody);
-                    ositemObject.remove("subitems_url");
-                }
             }
 
             returnArray += ositemObject;
+        }
+
+        return returnArray;
+    }
+
+    // Bring a refreshed top-level list up to date without emptying its
+    // categories.
+    //
+    // A category arrives from the repository as a name and a subitems_url,
+    // and its contents are fetched separately; once they land, subitems_url
+    // is replaced by subitems. So a refreshed list has categories that are
+    // once again nothing but a URL, and dropping the previous contents on
+    // the floor would blank every category until its sublist came back --
+    // or for good, if that fetch then failed, because a category with
+    // nothing in it is pruned from the chooser entirely.
+    QJsonArray carryOverSubitems(const QJsonArray &previous, const QJsonArray &incoming,
+                                 uint8_t count) {
+        if (count > MAX_SUBITEMS_DEPTH)
+            return incoming;
+
+        QHash<QString, QJsonArray> known;
+        for (const auto &entry : previous) {
+            const QJsonObject obj = entry.toObject();
+            const QString name = obj["name"].toString();
+            if (!name.isEmpty() && obj.contains("subitems"))
+                known.insert(name, obj["subitems"].toArray());
+        }
+
+        QJsonArray returnArray = {};
+        for (const auto &entry : incoming) {
+            QJsonObject obj = entry.toObject();
+            const auto found = known.constFind(obj["name"].toString());
+            if (found != known.constEnd()) {
+                if (obj.contains("subitems")) {
+                    // Both sides have contents: the new list is authoritative
+                    // for what is there, and the old one only for categories
+                    // nested inside it that have not been refetched yet.
+                    obj["subitems"] = carryOverSubitems(*found, obj["subitems"].toArray(),
+                                                        count + 1);
+                } else if (obj.contains("subitems_url")) {
+                    // Kept alongside subitems_url, not instead of it: the
+                    // refetch is queued and will replace these.
+                    obj.insert("subitems", *found);
+                }
+            }
+            returnArray += obj;
         }
 
         return returnArray;
@@ -1533,21 +2598,27 @@ bool ImageWriter::checkHWAndSWCapability(const QString &cap, const QString &diff
     return this->checkHWCapability(cap) && this->checkSWCapability(differentSWCap.isEmpty() ? cap : differentSWCap);
 }
 
+// Both sides trimmed, deliberately. The capability lists arrive from a
+// repository file, and the three routes into them did not agree: the
+// comma-separated and QVariantList setters trim each entry, the JSON ones
+// store what they were given. A list written ["i2c ", "spi"] therefore lost
+// i2c, and losing one takes a customisation option off the screen with
+// nothing to say why it is missing.
 bool ImageWriter::checkHWCapability(const QString &cap) {
     const auto needle = cap.trimmed().toLower();
     for (const auto &v : _hwCapabilities)
-        if (v.toString().toLower() == needle) return true;
+        if (v.toString().trimmed().toLower() == needle) return true;
     return false;
 }
 
 bool ImageWriter::checkSWCapability(const QString &cap) {
     const auto needle = cap.trimmed().toLower();
     for (const auto &v : _swCapabilities)
-        if (v.toString().toLower() == needle) return true;
+        if (v.toString().trimmed().toLower() == needle) return true;
     return false;
 }
 
-void ImageWriter::onOsListFetchComplete(const QByteArray &data, const QUrl &url)
+void ImageWriter::onOsListFetchComplete(const QByteArray &data, const QUrl &url, const QUrl &effectiveUrl)
 {
     // Calculate request duration for performance tracking
     quint32 durationMs = 0;
@@ -1560,6 +2631,21 @@ void ImageWriter::onOsListFetchComplete(const QByteArray &data, const QUrl &url)
     
     // Track if this is the top-level OS list request
     bool isTopLevelRequest = (url == osListUrl());
+    
+    // Only HTTP(S) redirects can change which server supplies a custom repository.
+    const QString repoScheme = url.scheme().toLower();
+    const bool redirectsApply = (repoScheme == QLatin1String("http") ||
+                                 repoScheme == QLatin1String("https"));
+    if (redirectsApply && isTopLevelRequest && customRepo() &&
+        effectiveUrl.isValid() && effectiveUrl != url) {
+        QString oldHost = _repo.host();
+        _repo = effectiveUrl;
+        QString newHost = _repo.host();
+        qDebug() << "Custom repo URL was redirected. Updated display from" << oldHost << "to" << newHost;
+        if (oldHost != newHost) {
+            emit customRepoHostChanged();
+        }
+    }
 
     auto response_object = QJsonDocument::fromJson(data).object();
 
@@ -1577,6 +2663,33 @@ void ImageWriter::onOsListFetchComplete(const QByteArray &data, const QUrl &url)
             _completeOsList = QJsonDocument(response_object);
             // Notify UI that OS list is now available (was unavailable, now has data)
             emit osListUnavailableChanged();
+        } else if (isTopLevelRequest) {
+            /* A refresh of the whole list, which is a replacement and not an
+               insertion. The repository asks to be refetched through
+               imager.refresh_interval_minutes and scheduleOsListRefresh()
+               obliges, so this is the reply to that -- but sending it through
+               findAndInsertJsonResult() below looks for an entry whose
+               subitems_url is this URL, finds none at the top level, and
+               hands back the list exactly as it was. A new release, a changed
+               download URL or a corrected checksum therefore never appeared
+               in a session that stayed open; only a restart picked it up.
+
+               Contents already fetched for a category are carried across so
+               it does not empty while its sublist is refetched below. */
+            QJsonObject imager_meta = response_object.contains("imager")
+                                          ? response_object["imager"].toObject()
+                                          : _completeOsList["imager"].toObject();
+            /* Built from the reply rather than from two named keys. The
+               repository ships os_list_<locale> beside os_list, and naming
+               only the two dropped every localised list the moment anything
+               was refetched -- so a reader who changed language after the
+               first fetch could never be handed the localised list again,
+               whatever locale was asked for. */
+            QJsonObject merged = response_object;
+            merged["imager"] = imager_meta;
+            merged["os_list"] = carryOverSubitems(_completeOsList["os_list"].toArray(),
+                                                  response_object["os_list"].toArray(), 1);
+            _completeOsList = QJsonDocument(merged);
         } else {
             // Preserve latest top-level imager metadata if present in the top-level fetch
             auto new_list = findAndInsertJsonResult(_completeOsList["os_list"].toArray(), response_object["os_list"].toArray(), url, 1);
@@ -1585,10 +2698,13 @@ void ImageWriter::onOsListFetchComplete(const QByteArray &data, const QUrl &url)
                 // Update imager metadata when this reply is for the top-level OS list
                 imager_meta = response_object["imager"].toObject();
             }
-            _completeOsList = QJsonDocument(QJsonObject({
-                {"imager", imager_meta},
-                {"os_list", new_list}
-            }));
+            /* Start from what is cached, so the localised lists and
+               anything else the repository sent survive a sublist arriving.
+               See the note in the branch above. */
+            QJsonObject merged = _completeOsList.object();
+            merged["imager"] = imager_meta;
+            merged["os_list"] = new_list;
+            _completeOsList = QJsonDocument(merged);
         }
 
         // Queue fetches for any subitems_url entries
@@ -1635,12 +2751,38 @@ void ImageWriter::onOsListFetchError(const QString &errorMessage, const QUrl &ur
     }
 
     qDebug() << "Failed to fetch URL [" << url << "]:" << errorMessage;
-    
+
+    // If the top-level OS list fetch fails with a connection error and we haven't
+    // tried IPv4-only yet, retry with IPv4-only mode. This handles Windows 11 systems
+    // with broken IPv6 routing where DNS returns AAAA records but IPv6 connections
+    // time out, while the browser's Happy Eyeballs falls back to IPv4 transparently.
+    if (isTopLevelRequest && _completeOsList.isEmpty()
+        && !CurlNetworkConfig::instance().ipv4Only()
+        && PlatformQuirks::hasNetworkConnectivity()) {
+        qDebug() << "OS list fetch failed with connectivity present - retrying with IPv4-only";
+        CurlNetworkConfig::instance().setIPv4Only(true);
+        _debugIPv4Only = true;
+        beginOSListFetch();
+        return;
+    }
+
     if (isTopLevelRequest) {
         if (_completeOsList.isEmpty()) {
             // No data at all - notify UI of offline state
             qWarning() << "Top-level OS list fetch failed:" << errorMessage << ". Operating in offline mode.";
             emit osListUnavailableChanged();
+
+            // Embedded has no Retry button, and its poll stops once the network
+            // looks ready, so a fetch made a moment too early -- before the
+            // lease, or before the clock was set -- was the only one there would
+            // ever be. Try again there. The desktop leaves it to the user's
+            // Retry and the network monitor, rather than calling a firewalled
+            // server every 30 seconds for as long as Imager is open.
+            if (isEmbeddedMode()) {
+                constexpr int kEmptyListRetryMs = 30 * 1000;
+                qWarning() << "Retrying the OS list in" << kEmptyListRetryMs / 1000 << "seconds.";
+                _osListRefreshTimer.start(kEmptyListRetryMs);
+            }
         } else {
             // We have stale data - reschedule refresh to retry later
             // Use a shorter retry interval (5 minutes) rather than full refresh interval
@@ -1771,6 +2913,10 @@ void ImageWriter::beginOSListFetch() {
         return;
     }
 
+    // Auto-detect system proxy (e.g. corporate proxy configured in Windows Internet Options).
+    // This is a no-op if a proxy was already detected or manually configured.
+    CurlNetworkConfig::instance().detectSystemProxy(topUrl);
+
     // Create a CurlFetcher to fetch the OS list
     auto *fetcher = new CurlFetcher(this);
     connect(fetcher, &CurlFetcher::finished, this, &ImageWriter::onOsListFetchComplete);
@@ -1803,7 +2949,7 @@ void ImageWriter::refreshOsListFrom(const QUrl &url) {
 }
 
 void ImageWriter::refreshOsListFromDefaultUrl() {
-    refreshOsListFrom(QUrl(QString(OSLIST_URL)));
+    refreshOsListFrom(defaultOsListUrl());
 }
 
 void ImageWriter::onOsListRefreshTimeout()
@@ -1819,7 +2965,11 @@ void ImageWriter::scheduleOsListRefresh()
     int jitterMinutes = 0;
 
     // CLI overrides take precedence when set (>= 0)
-    if (_refreshIntervalOverrideMinutes >= 0) {
+    // A negative override means "not set". Zero means "switch refresh off",
+    // so it must not fall through to the list's value below -- otherwise
+    // there is no way to disable a refresh the repository has asked for.
+    const bool intervalOverridden = (_refreshIntervalOverrideMinutes >= 0);
+    if (intervalOverridden) {
         baseMinutes = _refreshIntervalOverrideMinutes;
     }
     if (_refreshJitterOverrideMinutes >= 0) {
@@ -1831,7 +2981,7 @@ void ImageWriter::scheduleOsListRefresh()
         if (root.contains("imager")) {
             QJsonObject imager = root.value("imager").toObject();
             // New optional fields
-            if (baseMinutes <= 0 && imager.contains("refresh_interval_minutes")) {
+            if (!intervalOverridden && baseMinutes <= 0 && imager.contains("refresh_interval_minutes")) {
                 baseMinutes = imager.value("refresh_interval_minutes").toInt(0);
             }
             if (jitterMinutes <= 0 && imager.contains("refresh_jitter_minutes")) {
@@ -1857,11 +3007,17 @@ void ImageWriter::scheduleOsListRefresh()
     const int extraSeconds = (jitterSeconds > 0) ? QRandomGenerator::global()->bounded(jitterSeconds + 1) : 0;
     qint64 msec = baseMs + static_cast<qint64>(extraSeconds) * 1000;
 
-    // Cap to a reasonable max to avoid overflow (e.g., ~30 days)
-    const qint64 maxMs = static_cast<qint64>(30) * 24 * 60 * 60 * 1000;
+    // Cap to a reasonable max to avoid overflow. QTimer's interval is an int,
+    // so the ceiling is INT_MAX milliseconds -- about 24.8 days. The previous
+    // cap of 30 days was itself above that: a list asking for a long interval
+    // wrapped to a negative int and the timer then fired every millisecond,
+    // re-fetching the OS list in a tight loop.
+    constexpr qint64 maxMs = static_cast<qint64>(24) * 24 * 60 * 60 * 1000;
+    static_assert(maxMs <= std::numeric_limits<int>::max(),
+                  "refresh cap must fit in QTimer's int interval");
     if (msec > maxMs) msec = maxMs;
 
-    _osListRefreshTimer.start(msec);
+    _osListRefreshTimer.start(static_cast<int>(msec));
     qDebug() << "Scheduled OS list refresh in" << (msec/1000) << "seconds (base" << (baseMs/1000) << "+ jitter" << extraSeconds << ")";
 }
 
@@ -1949,9 +3105,10 @@ void ImageWriter::startProgressPolling()
                 });
     }
     
-    if (_thread) {
-        _progressWatchdog->start(_thread);
-    }
+    // NOTE: The watchdog is NOT started here. It will be started after device
+    // authorization completes, via the eventDriveAuthorization signal handler.
+    // This prevents false stall detection during the indeterminate macOS auth
+    // period where system dialogs block the thread but no I/O has begun. (#1511)
 }
 
 void ImageWriter::stopProgressPolling()
@@ -2001,6 +3158,67 @@ void ImageWriter::restartWrite(QString reason)
     }
 }
 
+void ImageWriter::setEjectState(EjectState state)
+{
+    if (_ejectState == state)
+        return;
+
+    _ejectState = state;
+    emit ejectStateChanged();
+}
+
+void ImageWriter::onEjectStarted()
+{
+    setEjectState(EjectState::EjectInProgress);
+}
+
+void ImageWriter::onEjectFinished(bool succeeded)
+{
+    // Ignore a stale result if a new write has already reset the state
+    if (_ejectState != EjectState::EjectInProgress)
+        return;
+
+    setEjectState(succeeded ? EjectState::EjectSucceeded : EjectState::EjectFailed);
+}
+
+void ImageWriter::ejectDrive()
+{
+    // The eject result (queued onEjectFinished) can arrive before the worker's
+    // finished() signal, so ejectState alone would let a retry overwrite a
+    // thread that is still winding down — check the thread pointer too.
+    if (_ejectState == EjectState::EjectInProgress || _manualEjectThread)
+        return;
+
+    // Only regular block devices can be ejected (not fastboot targets)
+    if (_dst.isEmpty() || _dst.startsWith("fastboot://"))
+        return;
+
+    setEjectState(EjectState::EjectInProgress);
+
+    const QString device = _dst;
+    // Guard `this` with a QPointer and deliver via the application object: the
+    // destructor does not join a slow eject, so the worker must never touch a
+    // destroyed ImageWriter.
+    QPointer<ImageWriter> self(this);
+    QThread *thread = QThread::create([self, device]() {
+        PlatformQuirks::DiskResult result =
+            PlatformQuirks::ejectDisk(PlatformQuirks::getEjectDevicePath(device));
+        const bool succeeded = (result == PlatformQuirks::DiskResult::Success);
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, succeeded]() {
+            if (self)
+                self->onEjectFinished(succeeded);
+        }, Qt::QueuedConnection);
+    });
+    _manualEjectThread = thread;
+    connect(thread, &QThread::finished, this, [this, thread]() {
+        thread->deleteLater();
+        // A retry may already own the member; only clear our own pointer.
+        if (_manualEjectThread == thread)
+            _manualEjectThread = nullptr;
+    });
+    thread->start();
+}
+
 void ImageWriter::setWriteState(WriteState state)
 {
     if (_writeState == state)
@@ -2022,6 +3240,7 @@ void ImageWriter::setWriteState(WriteState state)
         case WriteState::Writing:
         case WriteState::Verifying:
         case WriteState::Finalizing:
+        case WriteState::Cancelling:
             // Pause all scanning during write operations
             // Device removal will be detected by I/O errors in the write thread
             // This avoids 20+ seconds of overhead from drive enumeration
@@ -2051,18 +3270,34 @@ void ImageWriter::setVerifyEnabled(bool verify)
         _thread->setVerifyEnabled(verify);
 }
 
+void ImageWriter::setEjectEnabled(bool eject)
+{
+    _ejectEnabled = eject;
+    if (_thread)
+        _thread->setEjectEnabled(eject);
+}
+
 /* Relay events from download thread to QML */
 void ImageWriter::onSuccess()
 {
+    // Guard against a late success signal arriving after an error has
+    // already been reported (e.g. FastbootFlashThread falling through
+    // after a flash failure).
+    if (_writeState == WriteState::Failed || _writeState == WriteState::Cancelled ||
+        _writeState == WriteState::Cancelling) {
+        qDebug() << "Ignoring late success signal — write already in state:" << _writeState;
+        return;
+    }
+
     setWriteState(WriteState::Succeeded);
     stopProgressPolling();
-    
+
     // End performance stats session
     _performanceStats->endSession(true);
-    
+
     // Clear Pi Connect token on successful write completion
     clearConnectToken();
-    
+
     emit success();
 
     if (_settings.value("beep").toBool()) {
@@ -2074,15 +3309,26 @@ void ImageWriter::onError(QString msg)
 {
     // Guard against duplicate errors - device removal disconnects error signal,
     // but this catches any already-queued signals
-    if (_cancelledDueToDeviceRemoval || 
-        _writeState == WriteState::Failed || 
-        _writeState == WriteState::Cancelled) {
+    if (_cancelledDueToDeviceRemoval ||
+        _writeState == WriteState::Failed ||
+        _writeState == WriteState::Cancelled ||
+        _writeState == WriteState::Cancelling) {
         qDebug() << "Ignoring duplicate/late error:" << msg;
         return;
     }
     
     setWriteState(WriteState::Failed);
     stopProgressPolling();
+    
+    // Cancel any running write thread to prevent orphaned operations.
+    // Without this, a thread blocked on macOS auth could resume writing
+    // after the user starts a new write attempt, causing dual-write crashes. (#1511)
+    if (_thread && _thread->isRunning()) {
+        _thread->cancelDownload();
+    }
+    if (_fastbootFlashThread && _fastbootFlashThread->isRunning()) {
+        _fastbootFlashThread->cancel();
+    }
     
     // End performance stats session with error
     _performanceStats->endSession(false, msg);
@@ -2107,7 +3353,7 @@ void ImageWriter::onPreparationStatusUpdate(QString msg)
     emit preparationStatusUpdate(msg);
 }
 
-void ImageWriter::openFileDialog(const QString &title, const QString &filter)
+void ImageWriter::openFileDialog(const QString &title, const QString &filter, const QString &purpose)
 {
 #ifndef CLI_ONLY_BUILD
     QSettings settings;
@@ -2121,7 +3367,10 @@ void ImageWriter::openFileDialog(const QString &title, const QString &filter)
         path = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
 
     // Use native file dialog with modal behavior to main window
-    QString filename = NativeFileDialog::getOpenFileName(tr("Select image"),
+    // The caller's title, not a fixed one: this dialog is also used to pick a
+    // repository file, and titling that window "Select image" tells the user
+    // to choose the wrong kind of file.
+    QString filename = NativeFileDialog::getOpenFileName(title.isEmpty() ? tr("Select image") : title,
                                                         path,
                                                         filter,
                                                         _mainWindow);
@@ -2129,15 +3378,16 @@ void ImageWriter::openFileDialog(const QString &title, const QString &filter)
     // Process the selected file if one was chosen
     if (!filename.isEmpty())
     {
-        onFileSelected(filename);
+        onFileSelected(filename, purpose);
     }
 #else
     Q_UNUSED(title);
+    Q_UNUSED(purpose);
     Q_UNUSED(filter);
 #endif
 }
 
-void ImageWriter::onFileSelected(QString filename)
+void ImageWriter::onFileSelected(QString filename, const QString &purpose)
 {
     QFileInfo fi(filename);
     QSettings settings;
@@ -2151,7 +3401,7 @@ void ImageWriter::onFileSelected(QString filename)
             settings.sync();
         }
 
-        emit fileSelected(QUrl::fromLocalFile(filename));
+        emit fileSelected(QUrl::fromLocalFile(filename), purpose);
     }
     else
     {
@@ -2166,137 +3416,6 @@ void ImageWriter::onFileSelected(QString filename)
     }
 }
 
-void ImageWriter::_parseCompressedFile()
-{
-    struct archive *a = archive_read_new();
-    struct archive_entry *entry;
-    QByteArray fn = _src.toLocalFile().toLatin1();
-    int numFiles = 0;
-    _extrLen = 0;
-
-    archive_read_support_filter_all(a);
-    archive_read_support_format_all(a);
-
-    if (archive_read_open_filename(a, fn.data(), 10240) == ARCHIVE_OK)
-    {
-        while ( (archive_read_next_header(a, &entry)) == ARCHIVE_OK)
-        {
-            if (archive_entry_size(entry) > 0)
-            {
-              _extrLen += archive_entry_size(entry);
-              numFiles++;
-            }
-        }
-    }
-
-    if (numFiles > 1)
-        _multipleFilesInZip = true;
-
-    qDebug() << "Parsed .zip file containing" << numFiles << "files, uncompressed size:" << _extrLen;
-}
-
-void ImageWriter::_parseXZFile()
-{
-    QFile f(_src.toLocalFile());
-    lzma_stream_flags opts = { 0 };
-    _extrLen = 0;
-
-    if (f.size() > LZMA_STREAM_HEADER_SIZE && f.open(f.ReadOnly))
-    {
-        f.seek(f.size()-LZMA_STREAM_HEADER_SIZE);
-        QByteArray footer = f.read(LZMA_STREAM_HEADER_SIZE);
-        lzma_ret ret = lzma_stream_footer_decode(&opts, (const uint8_t *) footer.constData());
-
-        if (ret == LZMA_OK && opts.backward_size < 1000000 && opts.backward_size < f.size()-LZMA_STREAM_HEADER_SIZE)
-        {
-            f.seek(f.size()-LZMA_STREAM_HEADER_SIZE-opts.backward_size);
-            QByteArray buf = f.read(opts.backward_size+LZMA_STREAM_HEADER_SIZE);
-            lzma_index *idx;
-            uint64_t memlimit = UINT64_MAX;
-            size_t pos = 0;
-
-            ret = lzma_index_buffer_decode(&idx, &memlimit, NULL, (const uint8_t *) buf.constData(), &pos, buf.size());
-            if (ret == LZMA_OK)
-            {
-                _extrLen = lzma_index_uncompressed_size(idx);
-                qDebug() << "Parsed .xz file. Uncompressed size:" << _extrLen;
-            }
-            else
-            {
-                qDebug() << "Unable to parse index of .xz file";
-            }
-            lzma_index_end(idx, NULL);
-        }
-        else
-        {
-            qDebug() << "Unable to parse footer of .xz file";
-        }
-
-        f.close();
-    }
-}
-
-void ImageWriter::_parseGzFile()
-{
-    QFile f(_src.toLocalFile());
-    _extrLen = 0;
-
-    // Gzip trailer format (last 8 bytes):
-    // - CRC32 (4 bytes, little-endian)
-    // - ISIZE (4 bytes, little-endian) - original file size modulo 2^32
-    //
-    // IMPORTANT: The ISIZE field is only 32 bits, so it stores the original size
-    // modulo 2^32. This means we cannot reliably determine the uncompressed size
-    // for files larger than 4GB. We still parse it for storage space estimation,
-    // but mark the size as unreliable for progress display purposes.
-    const qint64 GZIP_TRAILER_SIZE = 8;
-
-    // Mark gzip extract size as unreliable - the format cannot accurately represent
-    // sizes >4GB, so progress percentage cannot be reliably calculated.
-    // This causes the UI to show an indeterminate progress bar instead of misleading percentages.
-    _extractSizeKnown = false;
-
-    if (f.size() > GZIP_TRAILER_SIZE && f.open(QIODevice::ReadOnly))
-    {
-        f.seek(f.size() - 4);  // Seek to ISIZE field (last 4 bytes)
-        QByteArray isizeData = f.read(4);
-
-        if (isizeData.size() == 4)
-        {
-            // ISIZE is stored as little-endian 32-bit unsigned integer
-            quint32 isize = static_cast<quint8>(isizeData[0]) |
-                           (static_cast<quint8>(isizeData[1]) << 8) |
-                           (static_cast<quint8>(isizeData[2]) << 16) |
-                           (static_cast<quint8>(isizeData[3]) << 24);
-
-            _extrLen = isize;
-
-            // Handle files larger than 4GB where ISIZE wraps around
-            // If the uncompressed size appears smaller than the compressed size,
-            // the original file was likely > 4GB. This is a heuristic for storage
-            // space checks but NOT reliable for progress calculation.
-            qint64 compressedSize = f.size();
-            while (_extrLen < static_cast<quint64>(compressedSize))
-            {
-                _extrLen += Q_UINT64_C(0x100000000);  // Add 4GB
-            }
-
-            qDebug() << "Parsed .gz file. Estimated uncompressed size:" << _extrLen
-                     << "(ISIZE field:" << isize << ") - size unreliable for progress";
-        }
-        else
-        {
-            qDebug() << "Unable to read ISIZE from .gz file";
-        }
-
-        f.close();
-    }
-    else
-    {
-        qDebug() << "Unable to open .gz file for parsing";
-    }
-}
-
 bool ImageWriter::isOnline()
 {
     // Use platform abstraction for network connectivity check
@@ -2305,24 +3424,49 @@ bool ImageWriter::isOnline()
     // For embedded mode, report IP addresses on status display and check time sync
     if (isEmbeddedMode()) {
         if (hasBasicConnectivity) {
-            /* Report detected IP addresses for embedded mode status display */
-            QList<QHostAddress> addresses = QNetworkInterface::allAddresses();
-            foreach (QHostAddress a, addresses)
+            // A link is up before DHCP has answered. Fetching then fails, and a
+            // first fetch that fails is not tried again, so keep polling until
+            // there is an address the fetch can use.
+            bool haveAddress = false;
+            const QList<QHostAddress> addresses = QNetworkInterface::allAddresses();
+            for (const QHostAddress &a : addresses)
             {
-                if (!a.isLoopback() && a.scopeId().isEmpty())
+                if (rpi_net::isUsableAddress(a))
                 {
                     qDebug() << "IP DETECTED: " << a.toString();
                     emit networkInfo(QString("IP: %1").arg(a.toString()));
+                    haveAddress = true;
                     break;
                 }
             }
-            
+            if (!haveAddress)
+                return false;
+
             // Check if network is truly ready (including time sync)
             bool networkReady = PlatformQuirks::isNetworkReady();
             if (networkReady) {
                 _networkchecktimer.stop();
-                beginOSListFetch();
-                emit networkOnline();
+
+                // Decided by the same state machine as the desktop branch
+                // below. This arm had no state at all: it fetched and emitted
+                // on every call, so a second caller -- isOnline() is
+                // Q_INVOKABLE -- abandoned the fetch in flight and started it
+                // again, and a list already in hand was fetched a second time.
+                // Embedded is the only mode that polls this, ten times a
+                // second, which is where the guard was most needed.
+                switch (rpi_net::planPollAction(true, _online,
+                                                !_completeOsList.isEmpty())) {
+                case rpi_net::PollAction::ComeOnlineAndFetch:
+                    _online = true;
+                    beginOSListFetch();
+                    emit networkOnline();
+                    break;
+                case rpi_net::PollAction::ComeOnline:
+                    _online = true;
+                    break;
+                default:
+                    break;
+                }
             }
             return networkReady;
         }
@@ -2333,22 +3477,30 @@ bool ImageWriter::isOnline()
     // unavailable, and we never successfully fetched the OS list, trigger a retry.
     // This handles the case where the initial fetch failed due to a firewall blocking
     // access, and the user later grants permission (fixes GitHub issue #1212).
-    if (hasBasicConnectivity && !_online && _completeOsList.isEmpty()) {
+    switch (rpi_net::planPollAction(hasBasicConnectivity, _online,
+                                    !_completeOsList.isEmpty())) {
+    case rpi_net::PollAction::ComeOnlineAndFetch:
         qDebug() << "Network now available and OS list empty - retrying fetch";
         _online = true;
         beginOSListFetch();
         emit networkOnline();
-    } else if (hasBasicConnectivity && !_online) {
+        break;
+
+    case rpi_net::PollAction::ComeOnline:
         // Network came online but we already have OS list data
         _online = true;
-    } else if (!hasBasicConnectivity && _online) {
+        break;
+
+    case rpi_net::PollAction::GoOffline:
         // Network went offline
         _online = false;
-    } else if (!hasBasicConnectivity && _completeOsList.isEmpty()) {
+        break;
+
+    case rpi_net::PollAction::ReportUnavailable:
         // No network and no OS list - notify UI so it can show offline state
         // This handles startup without network (fixes GitHub issue #809)
         emit osListUnavailableChanged();
-        
+
         // Start monitoring for network availability so we can auto-retry
         PlatformQuirks::startNetworkMonitoring([this](bool available) {
             if (available && _completeOsList.isEmpty()) {
@@ -2357,9 +3509,36 @@ bool ImageWriter::isOnline()
                 QMetaObject::invokeMethod(this, "beginOSListFetch", Qt::QueuedConnection);
             }
         });
+        break;
+
+    case rpi_net::PollAction::Nothing:
+        break;
     }
     
     return hasBasicConnectivity;
+}
+
+void ImageWriter::importGitHubKeys(const QString &username)
+{
+    const QString name = username.trimmed();
+    if (!rpi_ssh::isValidGitHubUsername(name)) {
+        emit gitHubKeysImported(name, {}, QStringLiteral("invalid"));
+        return;
+    }
+
+    auto *fetcher = new CurlFetcher(this);
+    auto report = [this, name](const QByteArray &body, const QString &error) {
+        const rpi_ssh::GitHubKeysResult r = rpi_ssh::interpretGitHubKeysReply(name, body, error);
+        if (!r.detail.isEmpty())
+            qWarning() << "GitHub keys for" << name << ":" << r.detail;
+        emit gitHubKeysImported(name, r.keys,
+                                QString::fromLatin1(rpi_ssh::gitHubKeysStatusName(r.status)));
+    };
+    connect(fetcher, &CurlFetcher::finished, this,
+            [report](const QByteArray &data, const QUrl &, const QUrl &) { report(data, QString()); });
+    connect(fetcher, &CurlFetcher::error, this,
+            [report](const QString &message, const QUrl &) { report(QByteArray(), message); });
+    fetcher->fetch(rpi_ssh::gitHubKeysUrl(name));
 }
 
 void ImageWriter::pollNetwork()
@@ -2425,21 +3604,39 @@ bool ImageWriter::hasWindowDecorations() const
 }
 
 /* Mount any USB sticks that can contain source images under /media */
+QString ImageWriter::sysBlockRoot() const
+{
+    return QStringLiteral("/sys/class/block");
+}
+
+int ImageWriter::mountReadOnly(const QString &devicePath, const QString &mountPoint)
+{
+    const QStringList args = { QStringLiteral("-o"), QStringLiteral("ro"),
+                               devicePath, mountPoint };
+    return QProcess::execute(QStringLiteral("mount"), args);
+}
+
 bool ImageWriter::mountUsbSourceMedia()
 {
     int devices = 0;
 #ifdef Q_OS_LINUX
-    QDir dir("/sys/class/block");
+    const QString blockRoot = sysBlockRoot();
+    const QString mediaRoot = usbMediaRoot();
+
+    QDir dir(blockRoot);
     const QStringList list = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
 
-    if (!dir.exists("/media"))
-        dir.mkdir("/media");
+    if (!dir.exists(mediaRoot))
+        dir.mkdir(mediaRoot);
 
     for (const QString &devname : list)
     {
-        if (!devname.startsWith("mmcblk0") && !QFile::symLinkTarget("/sys/class/block/"+devname).contains("/devices/virtual/"))
+        // mmcblk0 is the card the machine is running from, and anything
+        // under devices/virtual is not real storage. Mounting either would
+        // be reaching for the wrong disk entirely.
+        if (!devname.startsWith("mmcblk0") && !QFile::symLinkTarget(blockRoot+"/"+devname).contains("/devices/virtual/"))
         {
-            QString mntdir = "/media/"+devname;
+            QString mntdir = mediaRoot+"/"+devname;
 
             if (dir.exists(mntdir))
             {
@@ -2448,9 +3645,8 @@ bool ImageWriter::mountUsbSourceMedia()
             }
 
             dir.mkdir(mntdir);
-            QStringList args = { "-o", "ro", QString("/dev/")+devname, mntdir };
 
-            if ( QProcess::execute("mount", args) == 0 )
+            if ( mountReadOnly(QStringLiteral("/dev/")+devname, mntdir) == 0 )
                 devices++;
             else
                 dir.rmdir(mntdir);
@@ -2460,21 +3656,36 @@ bool ImageWriter::mountUsbSourceMedia()
     return devices > 0;
 }
 
+QString ImageWriter::usbMediaRoot() const
+{
+    return QStringLiteral("/media");
+}
+
+QString ImageWriter::mountUsbImageFolder()
+{
+    if (!mountUsbSourceMedia()) {
+        emit error(tr("No USB drive could be read. Connect a USB drive containing images and try again."));
+        return QString();
+    }
+    return QUrl::fromLocalFile(usbMediaRoot()).toString();
+}
+
 QByteArray ImageWriter::getUsbSourceOSlist()
 {
 #ifdef Q_OS_LINUX
     QJsonArray oslist;
-    QDir dir("/media");
+    const QString root = usbMediaRoot();
+    QDir dir(root);
     const QStringList medialist = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     QStringList namefilters = {"*.img", "*.zip", "*.gz", "*.xz", "*.zst", "*.wic"};
 
     for (const QString &devname : medialist)
     {
-        QDir subdir("/media/"+devname);
+        QDir subdir(root+"/"+devname);
         const QStringList files = subdir.entryList(namefilters, QDir::Files, QDir::Name);
         for (const QString &file : files)
         {
-            QString path = "/media/"+devname+"/"+file;
+            QString path = root+"/"+devname+"/"+file;
             QFileInfo fi(path);
 
             QJsonObject f = {
@@ -2512,6 +3723,7 @@ QString ImageWriter::_privKeyFileName()
 QString ImageWriter::getDefaultPubKey()
 {
     QByteArray pubkey;
+    PlatformQuirks::InvokingUserFsScope asUser;
     QFile pubfile(_pubKeyFileName());
 
     if (pubfile.exists() && pubfile.open(QFile::ReadOnly))
@@ -2530,21 +3742,20 @@ bool ImageWriter::hasPubKey()
 
 QString ImageWriter::_sshKeyGen()
 {
-#ifdef Q_OS_WIN
-    QString windir = QProcessEnvironment::systemEnvironment().value("windir");
-    return QDir::fromNativeSeparators(windir+"\\SysNative\\OpenSSH\\ssh-keygen.exe");
-#else
-    return "ssh-keygen";
-#endif
+    return PlatformQuirks::sshKeyGenPath();
 }
 
 bool ImageWriter::hasSshKeyGen()
 {
-#ifdef Q_OS_WIN
-    return QFile::exists(_sshKeyGen());
-#else
-    return !isEmbeddedMode();
-#endif
+    // Embedded builds ship without it whatever any path says.
+    if (isEmbeddedMode())
+        return false;
+
+    const QString keygen = _sshKeyGen();
+    if (keygen.isEmpty())
+        return false;
+    // A bare name is looked up on PATH; a path has to be what it claims.
+    return !keygen.contains(QLatin1Char('/')) || QFile::exists(keygen);
 }
 
 void ImageWriter::generatePubKey()
@@ -2556,10 +3767,12 @@ void ImageWriter::generatePubKey()
         QString progName = _sshKeyGen();
         QStringList args;
         args << "-t" << "rsa" << "-f" << _privKeyFileName() << "-N" << "";
+        PlatformQuirks::runAsInvokingUser(progName, args);
 
         if (!dir.exists(_sshKeyDir()))
         {
             qDebug() << "Creating" << _sshKeyDir();
+            PlatformQuirks::InvokingUserFsScope asUser;
             dir.mkdir(_sshKeyDir());
         }
 
@@ -2580,7 +3793,11 @@ QStringList ImageWriter::getTimezoneList()
     QStringList timezones;
     QFile f(":/timezones.txt");
     if (f.open(QFile::ReadOnly | QFile::Text)) {
-        timezones = QString::fromUtf8(f.readAll()).split('\n');
+        // SkipEmptyParts, as getCountryList() and getKeymapLayoutList()
+        // already do: the resource ends with a newline, so splitting without
+        // it left a blank entry at the end of the timezone dropdown that set
+        // no timezone at all when picked.
+        timezones = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
         for (QString &s : timezones)
             s = s.trimmed();
         f.close();
@@ -2705,6 +3922,8 @@ static void locationPermissionCallback(int authorized, void *context)
 
 QString ImageWriter::getSSID()
 {
+    if (sandboxRefuses("reading the Wi-Fi SSID"))
+        return QString();
 #ifdef Q_OS_DARWIN
     // On macOS, set up a callback to be notified if location permission is granted
     // after the initial timeout. This handles the race condition where the user
@@ -2717,6 +3936,8 @@ QString ImageWriter::getSSID()
 
 QString ImageWriter::getPSK()
 {
+    if (sandboxRefuses("reading the Wi-Fi key"))
+        return QString();
 #ifdef Q_OS_DARWIN
     /* On OSX the user is presented with a prompt for the admin password when opening the system key chain.
      * Request user permission through QML dialog instead of QtWidgets QMessageBox. */
@@ -2751,12 +3972,24 @@ QString ImageWriter::getPSK()
     return WlanCredentials::instance()->getPSK();
 }
 
+QString ImageWriter::getWifiModeForSSID(const QString &ssid)
+{
+    if (ssid.isEmpty() || sandboxRefuses("reading the Wi-Fi security type"))
+        return QString();
+    const unsigned akms = WlanCredentials::instance()->getAkmsForSSID(ssid.toUtf8());
+    const QString mode = QString::fromLatin1(rpi_wlan::wifiModeFor(rpi_wlan::classify(akms)));
+    qDebug() << "ImageWriter::getWifiModeForSSID(): AKMs" << Qt::hex << akms << "->" << mode;
+    return mode;
+}
+
 QString ImageWriter::getPSKForSSID(const QString &ssid)
 {
     if (ssid.isEmpty()) {
         qDebug() << "ImageWriter::getPSKForSSID(): Empty SSID provided, cannot retrieve PSK";
         return QString();
     }
+    if (sandboxRefuses("reading the Wi-Fi key"))
+        return QString();
 
 #ifdef Q_OS_DARWIN
     /* On OSX the user is presented with a prompt for the admin password when opening the system key chain.
@@ -2814,7 +4047,117 @@ bool ImageWriter::getBoolSetting(const QString &key)
 
 QString ImageWriter::getStringSetting(const QString &key)
 {
+    // The Connect organisation API key is a persisted secret: the
+    // UI is never allowed to read it back.  Use hasConnectOrgRegistration()
+    // / clearConnectOrgRegistration() from QML instead.
+    if (key == QLatin1String("connect_org_api_key"))
+        return QString();
     return _settings.value(key).toString();
+}
+
+void ImageWriter::setConnectOrgRegistration(const QString &apiKey,
+                                              const QString &descriptionPrefix)
+{
+    const QString trimmedKey = apiKey.trimmed();
+    const QString trimmedDesc = descriptionPrefix.trimmed();
+    if (trimmedKey.isEmpty()) {
+        // Leave any existing stored key intact; only update description.
+        setConnectOrgDescription(trimmedDesc);
+        return;
+    }
+    // The key is concatenated into "Authorization: Bearer <key>" before
+    // hitting curl_slist_append.  Any control character (CR, LF, NUL,
+    // etc.) would let a pasted value split the request and inject extra
+    // headers — reject up front rather than rely on the receiver.
+    for (QChar ch : trimmedKey) {
+        if (ch.unicode() < 0x20 || ch.unicode() == 0x7F) {
+            qWarning() << "Connect: refusing organisation API key with control characters";
+            return;
+        }
+    }
+    _secrets.setValue(QStringLiteral("connect_org_api_key"), trimmedKey);
+    _settings.setValue(QStringLiteral("connect_org_description"), trimmedDesc);
+    _settings.sync();
+}
+
+void ImageWriter::setConnectOrgDescription(const QString &descriptionPrefix)
+{
+    _settings.setValue(QStringLiteral("connect_org_description"),
+                       descriptionPrefix.trimmed());
+    _settings.sync();
+}
+
+void ImageWriter::clearConnectOrgRegistration()
+{
+    _secrets.remove(QStringLiteral("connect_org_api_key"));
+    _settings.remove(QStringLiteral("connect_org_description"));
+    _settings.sync();
+}
+
+bool ImageWriter::hasConnectOrgRegistration() const
+{
+    return !_secrets.value(QStringLiteral("connect_org_api_key"))
+                     .toString().isEmpty();
+}
+
+QString ImageWriter::getConnectOrgDescription() const
+{
+    return _settings.value(QStringLiteral("connect_org_description")).toString();
+}
+
+QVariantMap ImageWriter::requestOrgAuthKey(const QString &description, int ttlDays)
+{
+    QVariantMap out;
+    out.insert(QStringLiteral("ok"), false);
+
+    const QString apiKey =
+        _secrets.value(QStringLiteral("connect_org_api_key")).toString();
+    if (apiKey.isEmpty()) {
+        qWarning() << "Connect: cannot mint auth key — no organisation API key set";
+        out.insert(QStringLiteral("error"),
+                   tr("No organisation API key is configured."));
+        return out;
+    }
+
+    // Clamp the TTL.  The signature is Q_INVOKABLE so any QML caller
+    // (including a future bug) could ask for a 10-year key; cap it
+    // server-independently to a sensible window.  <= 0 falls through
+    // to the registrar's "omit field" path so the server picks its
+    // own default.
+    constexpr int kMaxTtlDays = 30;
+    if (ttlDays > kMaxTtlDays)
+        ttlDays = kMaxTtlDays;
+
+    ConnectDeviceRegistrar registrar(apiKey, QString());
+    auto result = registrar.requestAuthKey(description, ttlDays);
+    if (!result.ok) {
+        qWarning() << "Connect: auth-key request failed:" << result.errorMessage;
+        out.insert(QStringLiteral("error"), result.errorMessage);
+        return out;
+    }
+    // Defence-in-depth: the secret is about to be written into a
+    // shell heredoc / cloud-init runcmd as a Pi Connect token.  An
+    // attacker who can MITM (or compromise) the Connect API could
+    // return a "secret" containing newlines / shell metacharacters,
+    // closing the heredoc early and gaining root execution at first
+    // boot.  Reject anything that doesn't look like a real auth key.
+    if (!verifyAuthKey(result.secret, /*strict=*/false)) {
+        qWarning() << "Connect: API returned a secret that does not match the "
+                      "expected auth-key format; refusing to use it";
+        out.insert(QStringLiteral("error"),
+                   tr("Raspberry Pi Connect returned an unexpected response."));
+        return out;
+    }
+    qDebug() << "Connect: minted auth key id=" << result.id;
+    // Stash the secret directly in _piConnectToken (and emit the
+    // received signal so QML reflects the new token) instead of
+    // returning it to QML — keeps the secret off the QML stack and
+    // lets discardOrgMintedConnectToken() recognise it later.
+    _piConnectToken = result.secret;
+    _piConnectTokenIsOrgMinted = true;
+    emit connectTokenReceived(result.secret);
+    out.insert(QStringLiteral("ok"), true);
+    return out;
 }
 
 // Debug options implementation (secret menu: Cmd+Option+S on macOS, Ctrl+Alt+S on others)
@@ -2920,18 +4263,112 @@ void ImageWriter::setDebugSkipEndOfDevice(bool enabled)
     }
 }
 
-// Platform-specific implementation (defined in platform-specific source files)
-extern QString getRsaKeyFingerprint(const QString &keyPath);
+bool ImageWriter::getDebugIgnoreDeviceLimits() const
+{
+    return _debugIgnoreDeviceLimits;
+}
+
+void ImageWriter::setDebugIgnoreDeviceLimits(bool enabled)
+{
+    if (_debugIgnoreDeviceLimits != enabled) {
+        _debugIgnoreDeviceLimits = enabled;
+        qDebug() << "Debug: Ignore device I/O limits" << (enabled ? "enabled" : "disabled");
+    }
+}
+
+bool ImageWriter::getDebugRpiboot() const
+{
+    return _debugRpiboot;
+}
+
+void ImageWriter::setDebugRpiboot(bool enabled)
+{
+    if (_debugRpiboot != enabled) {
+        _debugRpiboot = enabled;
+        _drivelist.setRpibootEnabled(enabled);
+        _drivelist.setFastbootScanEnabled(enabled);
+        // Sticky across runs — restored in the constructor.
+        _settings.setValue(QStringLiteral("debug_rpiboot"), enabled);
+        _settings.sync();
+        qDebug() << "Debug: Rpiboot/fastboot support" << (enabled ? "enabled" : "disabled");
+    }
+}
+
+QString ImageWriter::getDebugCustomFastbootGadget() const
+{
+    return _debugCustomFastbootGadget;
+}
+
+void ImageWriter::setDebugCustomFastbootGadget(const QString &path)
+{
+    // The QML file dialog returns file:// URLs; convert to a local path
+    // so downstream code (FirmwareManager::ensureAvailable) can use it
+    // with std::filesystem::copy_file.
+    QString localPath = path;
+    if (localPath.startsWith(QStringLiteral("file://"))) {
+        localPath = QUrl(localPath).toLocalFile();
+    }
+    if (_debugCustomFastbootGadget != localPath) {
+        _debugCustomFastbootGadget = localPath;
+        qDebug() << "Debug: Custom fastboot gadget" << (localPath.isEmpty() ? "cleared" : localPath);
+    }
+}
+
+bool ImageWriter::getDebugForceSecureBoot() const
+{
+    return _debugForceSecureBoot;
+}
+
+void ImageWriter::setDebugForceSecureBoot(bool enabled)
+{
+    if (_debugForceSecureBoot != enabled) {
+        _debugForceSecureBoot = enabled;
+        qDebug() << "Debug: Force Secure Boot available" << (enabled ? "enabled" : "disabled");
+    }
+}
+
+bool ImageWriter::getDebugSignFastbootGadget() const
+{
+    return _debugSignFastbootGadget;
+}
+
+void ImageWriter::setDebugSignFastbootGadget(bool enabled)
+{
+    if (_debugSignFastbootGadget != enabled) {
+        _debugSignFastbootGadget = enabled;
+        qDebug() << "Debug: Sign fastboot gadget" << (enabled ? "enabled" : "disabled");
+    }
+}
 
 QString ImageWriter::getRsaKeyFingerprint(const QString &keyPath)
 {
-    // Delegate to platform-specific implementation
-    return ::getRsaKeyFingerprint(keyPath);
+    if (keyPath.isEmpty() || !QFile::exists(keyPath)) {
+        return QString();
+    }
+
+    // The boot ROM hashes its 264-byte (N little-endian || E little-endian) blob
+    // to produce the fingerprint it reports back. The PAL builds that same blob
+    // natively on every platform, so the fingerprint is just SHA-256 of it.
+    const QByteArray bootloaderFormat = SecureBootCrypto::extractRsaPubkeyBin(keyPath);
+    if (bootloaderFormat.size() != 264) {
+        qDebug() << "getRsaKeyFingerprint: extractRsaPubkeyBin returned"
+                 << bootloaderFormat.size() << "bytes, expected 264";
+        return QString();
+    }
+
+    const QByteArray hash = QCryptographicHash::hash(bootloaderFormat, QCryptographicHash::Sha256);
+
+    QString fingerprint;
+    for (int i = 0; i < 16 && i < hash.size(); i++) {
+        fingerprint += QString("%1").arg(static_cast<unsigned char>(hash[i]), 2, 16, QChar('0'));
+        if (i == 7) fingerprint += ":";
+    }
+    return fingerprint.toUpper();
 }
 
 void ImageWriter::setSetting(const QString &key, const QVariant &value)
 {
-    _settings.setValue(key, value);
+    _secrets.setValue(key, value);
     _settings.sync();
 }
 
@@ -2977,15 +4414,30 @@ void ImageWriter::applyCustomisationFromSettings(const QVariantMap &settings)
 
     // If the selected image does not support customisation, ensure nothing is staged
     if (_initFormat.isEmpty()) {
+        _customisationCreatesUser = false;
         setImageCustomisation(QByteArray(), QByteArray(), QByteArray(), QByteArray(), QByteArray(), NoAdvancedOptions);
         return;
     }
 
+    // A name and a password: an account with no password cannot be signed in to.
+    _customisationCreatesUser =
+        !settings.value(QStringLiteral("sshUserName")).toString().trimmed().isEmpty()
+        && (!settings.value(QStringLiteral("sshUserPassword")).toString().isEmpty()
+            || !settings.value(QStringLiteral("sshUserPasswordPlain")).toString().isEmpty());
+
+    // Make the selected OS release date available to the generator so it can
+    // choose the right password hashing algorithm (yescrypt vs sha256crypt)
+    // when hashing a freshly entered plaintext password at generation time.
+    QVariantMap s = settings;
+    s.insert(QStringLiteral("osReleaseDate"), _osReleaseDate);
+
     if (_initFormat == "systemd") {
-        _applySystemdCustomisationFromSettings(settings);
+        _applySystemdCustomisationFromSettings(s);
+    } else if (_initFormat == "rpi-preseed") {
+        _applyRpiPreseedCustomisationFromSettings(s);
     } else {
         // customisation for cloudinit and cloudinit-rpi
-        _applyCloudInitCustomisationFromSettings(settings);
+        _applyCloudInitCustomisationFromSettings(s);
     }
 }
 
@@ -2993,23 +4445,31 @@ void ImageWriter::_applySystemdCustomisationFromSettings(const QVariantMap &s)
 {
     // Use CustomisationGenerator for script generation
     QByteArray script = rpi_imager::CustomisationGenerator::generateSystemdScript(s, _piConnectToken);
-    
-    // Extract recommendedWifiCountry for cmdline append
-    QByteArray cmdlineAppend;
-    const QString wifiCountry = s.value("recommendedWifiCountry").toString().trimmed();
-    if (!wifiCountry.isEmpty()) {
-        cmdlineAppend = QByteArray(" ") + QByteArray("cfg80211.ieee80211_regdom=") + wifiCountry.toUtf8();
-    }
 
-    // Check if secure boot should be enabled
-    // Note: Don't validate rsaKeyPath with QFile::exists() here - it can be slow on
-    // iCloud-synced or network paths. The actual write operation will validate the file.
+    QByteArray cmdlineAppend;
     ImageOptions::AdvancedOptions advOpts = NoAdvancedOptions;
-    bool secureBootEnabled = s.value("secureBootEnabled").toBool();
-    QString rsaKeyPath = _settings.value("secureboot_rsa_key").toString();
-    if (secureBootEnabled && !rsaKeyPath.isEmpty()) {
-        advOpts |= ImageOptions::EnableSecureBoot;
-        qDebug() << "Secure boot enabled with RSA key:" << rsaKeyPath;
+
+    if (!script.isEmpty()) {
+        const QString wifiCountry = s.value("recommendedWifiCountry").toString().trimmed();
+        if (!wifiCountry.isEmpty()) {
+            // Held to a country code: this lands on the kernel command
+            // line, where a space starts another parameter.
+            const QString regdom =
+                rpi_imager::CustomisationGenerator::sanitisedCountryCode(wifiCountry);
+            if (!regdom.isEmpty())
+                cmdlineAppend = QByteArray(" ") + QByteArray("cfg80211.ieee80211_regdom=")
+                                + regdom.toUtf8();
+        }
+
+        // Check if secure boot should be enabled
+        // Note: Don't validate rsaKeyPath with QFile::exists() here - it can be slow on
+        // iCloud-synced or network paths. The actual write operation will validate the file.
+        bool secureBootEnabled = s.value("secureBootEnabled").toBool();
+        QString rsaKeyPath = _settings.value("secureboot_rsa_key").toString();
+        if (secureBootEnabled && !rsaKeyPath.isEmpty()) {
+            advOpts |= ImageOptions::EnableSecureBoot;
+            qDebug() << "Secure boot enabled with RSA key:" << rsaKeyPath;
+        }
     }
 
     setImageCustomisation(QByteArray(), cmdlineAppend, script, QByteArray(), QByteArray(), advOpts);
@@ -3027,91 +4487,132 @@ void ImageWriter::_applyCloudInitCustomisationFromSettings(const QVariantMap &s)
     QByteArray netcfg = rpi_imager::CustomisationGenerator::generateCloudInitNetworkConfig(
         s, hasCcRpi);
     
-    // Extract recommendedWifiCountry for cmdline append
+    // Only emit cmdline / advanced options when there is actual content to
+    // customise.  A stale persisted recommendedWifiCountry should not cause
+    // device writes when customisation was skipped.
     QByteArray cmdlineAppend;
-    const QString wifiCountry = s.value("recommendedWifiCountry").toString().trimmed();
-    if (!wifiCountry.isEmpty()) {
-        cmdlineAppend = QByteArray(" ") + QByteArray("cfg80211.ieee80211_regdom=") + wifiCountry.toUtf8();
-    }
-    
-    // Check if secure boot should be enabled
-    // Note: Don't validate rsaKeyPath with QFile::exists() here - it can be slow on
-    // iCloud-synced or network paths. The actual write operation will validate the file.
     ImageOptions::AdvancedOptions advOpts = NoAdvancedOptions;
-    bool secureBootEnabled = s.value("secureBootEnabled").toBool();
-    QString rsaKeyPath = _settings.value("secureboot_rsa_key").toString();
-    if (secureBootEnabled && !rsaKeyPath.isEmpty()) {
-        advOpts |= ImageOptions::EnableSecureBoot;
-        qDebug() << "Secure boot enabled with RSA key:" << rsaKeyPath;
-    }
-    
-    setImageCustomisation(QByteArray(), cmdlineAppend, QByteArray(), cloud, netcfg, advOpts);
-}
 
-QString ImageWriter::crypt(const QByteArray &password)
-{
-    QByteArray saltchars =
-      "./0123456789ABCDEFGHIJKLMNOPQRST"
-      "UVWXYZabcdefghijklmnopqrstuvwxyz";
-    std::mt19937 gen(static_cast<unsigned>(QDateTime::currentMSecsSinceEpoch()));
-    std::uniform_int_distribution<> uid(0, saltchars.length()-1);
+    bool hasContent = !cloud.isEmpty() || !netcfg.isEmpty();
+    if (hasContent) {
+        const QString wifiCountry = s.value("recommendedWifiCountry").toString().trimmed();
+        if (!wifiCountry.isEmpty()) {
+            // Held to a country code: this lands on the kernel command
+            // line, where a space starts another parameter.
+            const QString regdom =
+                rpi_imager::CustomisationGenerator::sanitisedCountryCode(wifiCountry);
+            if (!regdom.isEmpty())
+                cmdlineAppend = QByteArray(" ") + QByteArray("cfg80211.ieee80211_regdom=")
+                                + regdom.toUtf8();
+        }
 
-    // Determine whether to use yescrypt (for OS released after Jan 1, 2023) or sha256crypt
-    bool useYescrypt = false;
-    if (!_osReleaseDate.isEmpty()) {
-        // Parse release date in format "YYYY-MM-DD"
-        QDate releaseDate = QDate::fromString(_osReleaseDate, "yyyy-MM-dd");
-        QDate cutoffDate(2023, 1, 1);
-        if (releaseDate.isValid() && releaseDate >= cutoffDate) {
-            useYescrypt = true;
+        // Check if secure boot should be enabled
+        // Note: Don't validate rsaKeyPath with QFile::exists() here - it can be slow on
+        // iCloud-synced or network paths. The actual write operation will validate the file.
+        bool secureBootEnabled = s.value("secureBootEnabled").toBool();
+        QString rsaKeyPath = _settings.value("secureboot_rsa_key").toString();
+        if (secureBootEnabled && !rsaKeyPath.isEmpty()) {
+            advOpts |= ImageOptions::EnableSecureBoot;
+            qDebug() << "Secure boot enabled with RSA key:" << rsaKeyPath;
         }
     }
 
-    if (useYescrypt) {
-        // Use yescrypt for newer OS releases
-        QByteArray salt;
-        for (int i=0; i<16; i++)  // yescrypt uses longer salts
-            salt += saltchars[uid(gen)];
-        
-        char *result = yescrypt_crypt(password.constData(), salt.constData());
-        return result ? QString(result) : QString();
-    } else {
-        // Use sha256crypt for older OS releases
-        QByteArray salt = "$5$";
-        for (int i=0; i<10; i++)
-            salt += saltchars[uid(gen)];
-        
-        return sha256_crypt(password.constData(), salt.constData());
-    }
+    setImageCustomisation(QByteArray(), cmdlineAppend, QByteArray(), cloud, netcfg, advOpts);
 }
 
-QString ImageWriter::pbkdf2(const QByteArray &psk, const QByteArray &ssid)
+void ImageWriter::_applyRpiPreseedCustomisationFromSettings(const QVariantMap &s)
 {
-    return QPasswordDigestor::deriveKeyPbkdf2(QCryptographicHash::Sha1, psk, ssid, 4096, 32).toHex();
+    // Use CustomisationGenerator for rpi-preseed.toml generation
+    const bool sshEnabled = s.value("sshEnabled").toBool();
+    const bool hasCcRpi = imageSupportsCcRpi();
+
+    QByteArray toml = rpi_imager::CustomisationGenerator::generateRpiPreseedToml(
+        s, _piConnectToken, hasCcRpi, sshEnabled, getCurrentUser());
+
+    QByteArray cmdlineAppend;
+    ImageOptions::AdvancedOptions advOpts = NoAdvancedOptions;
+
+    // Only emit cmdline / advanced options when there is actual content to
+    // customise, so a stale persisted recommendedWifiCountry cannot trigger a
+    // device write when customisation was skipped.
+    if (!toml.isEmpty()) {
+        // Set the Wi-Fi regulatory domain on the kernel cmdline, as the systemd
+        // and cloud-init paths do. rpi-preseed's [wlan] applier also sets the
+        // country, but only when an SSID is present; doing it here additionally
+        // covers the country-without-SSID case and is harmless when both apply.
+        const QString wifiCountry = s.value("recommendedWifiCountry").toString().trimmed();
+        if (!wifiCountry.isEmpty()) {
+            // Held to a country code: this lands on the kernel command
+            // line, where a space starts another parameter.
+            const QString regdom =
+                rpi_imager::CustomisationGenerator::sanitisedCountryCode(wifiCountry);
+            if (!regdom.isEmpty())
+                cmdlineAppend = QByteArray(" ") + QByteArray("cfg80211.ieee80211_regdom=")
+                                + regdom.toUtf8();
+        }
+
+        // Check if secure boot should be enabled
+        // Note: Don't validate rsaKeyPath with QFile::exists() here - it can be slow on
+        // iCloud-synced or network paths. The actual write operation will validate the file.
+        bool secureBootEnabled = s.value("secureBootEnabled").toBool();
+        QString rsaKeyPath = _settings.value("secureboot_rsa_key").toString();
+        if (secureBootEnabled && !rsaKeyPath.isEmpty()) {
+            advOpts |= ImageOptions::EnableSecureBoot;
+            qDebug() << "Secure boot enabled with RSA key:" << rsaKeyPath;
+        }
+    }
+
+    // rpi-preseed consumes a single /boot/firmware/rpi-preseed.toml on first
+    // boot, so the payload is staged in the firstrun slot; the device writers
+    // pick the destination filename from _initFormat. No cmdline pointer to the
+    // file is needed (unlike systemd.run= or ds=nocloud): rpi-preseed's units
+    // are triggered by the file's presence on the boot partition.
+    setImageCustomisation(QByteArray(), cmdlineAppend, toml, QByteArray(), QByteArray(), advOpts);
+}
+
+QString ImageWriter::hashUserPassword(const QString &plaintext)
+{
+    // Hash eagerly so the caller can discard the plaintext immediately and keep
+    // only the hash. The algorithm choice (yescrypt vs sha256crypt) follows the
+    // currently selected OS's release date. Crypto lives in CustomisationGenerator.
+    if (plaintext.isEmpty())
+        return QString();
+    return rpi_imager::CustomisationGenerator::cryptPassword(plaintext.toUtf8(), _osReleaseDate);
+}
+
+bool ImageWriter::savedUserPasswordUsableWithCurrentOs(const QString &cryptHash) const
+{
+    if (cryptHash.isEmpty())
+        return true;
+    // sha256crypt is accepted on every target; only a yescrypt hash can be
+    // incompatible, and only when the selected OS predates yescrypt support.
+    if (!rpi_imager::CustomisationGenerator::isYescryptHash(cryptHash))
+        return true;
+    return rpi_imager::CustomisationGenerator::osUsesYescrypt(_osReleaseDate);
+}
+
+QString ImageWriter::wifiSsidOctetsBase64(const QString &ssid) const
+{
+    return QString::fromLatin1(ssid.toUtf8().toBase64());
 }
 
 void ImageWriter::setSavedCustomisationSettings(const QVariantMap &map)
 {
-    _settings.beginGroup("imagecustomization");
-    _settings.remove("");
-    const QStringList keys = map.keys();
-    for (const QString &key : keys) {
-        _settings.setValue(key, map.value(key));
-    }
-    _settings.endGroup();
+    _secrets.clearGroup(QStringLiteral("imagecustomization"));
+    for (auto it = map.constBegin(); it != map.constEnd(); ++it)
+        _secrets.setValue(QStringLiteral("imagecustomization/") + it.key(), it.value());
     _settings.sync();
 }
 
 QVariantMap ImageWriter::getSavedCustomisationSettings()
 {
-    QVariantMap result;
-
-    _settings.beginGroup("imagecustomization");
-    const QStringList keys = _settings.childKeys();
-    for (const QString &key : keys) {
-        result.insert(key, _settings.value(key));
+    // Earlier versions stored a derived PMK. It is equivalent to the
+    // passphrase for WPA2, so it is deleted rather than kept around.
+    if (_settings.contains(QStringLiteral("imagecustomization/wifiPasswordCrypt"))) {
+        _settings.remove(QStringLiteral("imagecustomization/wifiPasswordCrypt"));
+        _settings.sync();
     }
-    _settings.endGroup();
+    QVariantMap result = _secrets.group(QStringLiteral("imagecustomization"));
 
     // Belt-and-braces: deduplicate SSH authorized keys if present.
     // Many UIs allow pasting multiple keys; ensure unique entries using a
@@ -3143,17 +4644,19 @@ QVariantMap ImageWriter::getSavedCustomisationSettings()
 
 void ImageWriter::setPersistedCustomisationSetting(const QString &key, const QVariant &value)
 {
-    _settings.beginGroup("imagecustomization");
-    _settings.setValue(key, value);
-    _settings.endGroup();
+    _secrets.setValue(QStringLiteral("imagecustomization/") + key, value);
     _settings.sync();
 }
 
 void ImageWriter::removePersistedCustomisationSetting(const QString &key)
 {
-    _settings.beginGroup("imagecustomization");
-    _settings.remove(key);
-    _settings.endGroup();
+    _secrets.remove(QStringLiteral("imagecustomization/") + key);
+    _settings.sync();
+}
+
+void ImageWriter::clearSavedCustomisationSettings()
+{
+    _secrets.clearGroup(QStringLiteral("imagecustomization"));
     _settings.sync();
 }
 
@@ -3162,9 +4665,150 @@ bool ImageWriter::imageSupportsCustomization()
     return !_initFormat.isEmpty();
 }
 
+bool ImageWriter::imageRequiresUser()
+{
+    // A custom image carries no manifest, so a capability left over from the
+    // OS chosen before it does not apply.
+    return imageSupportsCustomization() && checkSWCapability(QStringLiteral("user_required"));
+}
+
+namespace {
+const QString kAcceptedEulaDigests = QStringLiteral("accepted_eula_digests");
+}
+
+void ImageWriter::_forgetEula()
+{
+    _eulaText.clear();
+    _eulaDigest.clear();
+    if (_eulaFetcher)
+        _eulaFetcher->cancel();
+    _eulaFetcher.clear();
+}
+
+void ImageWriter::setEulaUrl(const QString &url)
+{
+    _forgetEula();
+    _eulaUrl = url.trimmed();
+}
+
+bool ImageWriter::imageRequiresEula() const
+{
+    return !_eulaUrl.isEmpty();
+}
+
+void ImageWriter::fetchEula()
+{
+    if (_eulaUrl.isEmpty())
+    {
+        emit eulaFailed(tr("The selected OS has no licence to accept."));
+        return;
+    }
+    if (!_eulaDigest.isEmpty())
+    {
+        emit eulaReady(_eulaText, isEulaAccepted());
+        return;
+    }
+    if (_eulaFetcher)
+        return;
+
+    const QUrl url(_eulaUrl, QUrl::StrictMode);
+    if (!url.isValid() || url.scheme() != QLatin1String("https") || url.host().isEmpty())
+    {
+        emit eulaFailed(tr("The OS list gives a licence address that is not https, so it cannot be shown. "
+                           "Please report this to whoever publishes the OS list."));
+        return;
+    }
+
+    auto *fetcher = new CurlFetcher(this);
+    fetcher->setMaxSize(maxEulaBytes);
+    _eulaFetcher = fetcher;
+    // The OS may have changed while this was under way; only the current
+    // fetch is listened to.
+    connect(fetcher, &CurlFetcher::finished, this,
+            [this, fetcher](const QByteArray &data, const QUrl &, const QUrl &effectiveUrl) {
+                if (_eulaFetcher.data() != fetcher)
+                    return;
+                _eulaFetcher.clear();
+                onEulaFetched(data, QString(), effectiveUrl);
+            });
+    connect(fetcher, &CurlFetcher::error, this,
+            [this, fetcher](const QString &message, const QUrl &requested) {
+                if (_eulaFetcher.data() != fetcher)
+                    return;
+                _eulaFetcher.clear();
+                onEulaFetched(QByteArray(), message, requested);
+            });
+    fetcher->fetch(url);
+}
+
+void ImageWriter::onEulaFetched(const QByteArray &body, const QString &fetchError, const QUrl &effectiveUrl)
+{
+    _eulaText.clear();
+    _eulaDigest.clear();
+
+    if (!fetchError.isEmpty())
+    {
+        emit eulaFailed(tr("The licence could not be downloaded: %1").arg(fetchError));
+        return;
+    }
+    // Redirects may leave https; what is accepted must have arrived over it.
+    if (effectiveUrl.scheme() != QLatin1String("https"))
+    {
+        emit eulaFailed(tr("The licence was redirected to an address that is not https, so it cannot be shown."));
+        return;
+    }
+    if (body.size() > maxEulaBytes)
+    {
+        emit eulaFailed(tr("The licence is larger than %1 KiB, so it cannot be shown.").arg(maxEulaBytes / 1024));
+        return;
+    }
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
+    const QString text = decoder(body);
+    if (decoder.hasError())
+    {
+        emit eulaFailed(tr("The licence is not UTF-8 text, so it cannot be shown."));
+        return;
+    }
+    if (text.trimmed().isEmpty())
+    {
+        emit eulaFailed(tr("The licence is empty."));
+        return;
+    }
+
+    _eulaText = text;
+    _eulaDigest = QString::fromLatin1(QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex());
+    emit eulaReady(_eulaText, isEulaAccepted());
+}
+
+void ImageWriter::setEulaAccepted(bool accepted)
+{
+    if (_eulaDigest.isEmpty())
+        return;
+    QStringList digests = _settings.value(kAcceptedEulaDigests).toStringList();
+    if (digests.contains(_eulaDigest) == accepted)
+        return;
+    if (accepted)
+        digests.append(_eulaDigest);
+    else
+        digests.removeAll(_eulaDigest);
+    _settings.setValue(kAcceptedEulaDigests, digests);
+    _settings.sync();
+}
+
+bool ImageWriter::isEulaAccepted() const
+{
+    return !_eulaDigest.isEmpty()
+        && _settings.value(kAcceptedEulaDigests).toStringList().contains(_eulaDigest);
+}
+
 bool ImageWriter::imageSupportsCcRpi()
 {
     return _initFormat == "cloudinit-rpi";
+}
+
+bool ImageWriter::imageSupportsInterfaceCustomisation()
+{
+    return _initFormat == "cloudinit-rpi" || _initFormat == "rpi-preseed";
 }
 
 QStringList ImageWriter::getTranslations()
@@ -3192,18 +4836,117 @@ void ImageWriter::changeLanguage(const QString &newLanguageName)
     QString langcode = _translations[newLanguageName];
     qDebug() << "Changing language to" << langcode;
 
-    QTranslator *trans = new QTranslator();
-    if (trans->load(":/i18n/rpi-imager_"+langcode+".qm"))
+    if (installTranslation(langcode))
     {
-        replaceTranslator(trans);
         _currentLang = newLanguageName;
         _currentLangcode = langcode;
+        /* Numbers as well as words. Only startup set the default locale, so
+         * a reader who switched language afterwards was shown translated
+         * text with the decimal separator of whatever language the machine
+         * started in.
+         */
+        QLocale::setDefault(QLocale(langcode));
     }
     else
     {
         qDebug() << "Failed to load translation file";
-        delete trans;
     }
+}
+
+void ImageWriter::setLanguageForLocale(const QLocale &locale)
+{
+    const QString langcode = translationForLocale(locale, _translations.values());
+    if (langcode.isEmpty())
+        return;
+
+    qDebug() << "Language for locale" << locale.name() << "is" << langcode;
+    if (installTranslation(langcode))
+    {
+        _currentLang = _translations.key(langcode);
+        _currentLangcode = langcode;
+    }
+}
+
+QString ImageWriter::translationForLocale(const QLocale &locale, const QStringList &langcodes)
+{
+    /* The translations are named with BCP 47 tags ("pt-BR"), the form
+       uiLanguages() gives. QTranslator::load(QLocale, ...) would look for
+       "pt_BR" instead, and settle for "pt". */
+    auto find = [&langcodes](const QString &tag) -> QString {
+        for (const QString &langcode : langcodes)
+        {
+            if (langcode.compare(tag, Qt::CaseInsensitive) == 0)
+                return langcode;
+        }
+        return QString();
+    };
+
+    /* One entry at a time, and each settled before the next is looked at.
+       Qt adds a likely region to every bare language in LANGUAGE, so a UK
+       desktop's en_GB:en arrives as en-Latn-GB, en-GB, en-Latn-US, en-US,
+       en-Latn, en. Matching whole tags across the list first gave that
+       desktop en-US, and pt_PT:pt pt-BR.
+
+       Within an entry the region is tried before the bare language, and a
+       script subtag is passed over on the way: the first entry for Brazil is
+       pt-Latn-BR, and for Taiwan zh-Hant-TW, but the translations are pt-BR
+       and zh-TW. */
+    for (const QString &tag : locale.uiLanguages())
+    {
+        const QStringList subtags = tag.split('-');
+        const QString &language = subtags.first();
+
+        // A region is two letters or three digits; a script is four letters
+        for (qsizetype i = 1; i < subtags.size(); ++i)
+        {
+            const QString &subtag = subtags.at(i);
+            if (subtag.size() == 2 || (subtag.size() == 3 && subtag.at(0).isDigit()))
+            {
+                const QString langcode = find(language + '-' + subtag);
+                if (!langcode.isEmpty())
+                    return langcode;
+                break;
+            }
+        }
+
+        const QString langcode = find(language);
+        if (!langcode.isEmpty())
+            return langcode;
+    }
+
+    return QString();
+}
+
+bool ImageWriter::installTranslation(const QString &langcode)
+{
+    QList<QTranslator *> translators;
+    auto load = [&translators](const QString &code) {
+        QTranslator *trans = new QTranslator();
+        if (trans->load(":/i18n/rpi-imager_"+code+".qm"))
+        {
+            translators.append(trans);
+            return true;
+        }
+        delete trans;
+        return false;
+    };
+
+    /* A regional translation goes over its language's, so what it has not
+       translated yet comes out in that language rather than in English:
+       pt-BR falls back on pt, zh-TW on zh. Qt searches the translator
+       installed last first. */
+    const qsizetype dash = langcode.indexOf('-');
+    if (dash > 0)
+        load(langcode.left(dash));
+
+    if (!load(langcode))
+    {
+        qDeleteAll(translators);
+        return false;
+    }
+
+    replaceTranslators(translators);
+    return true;
 }
 
 void ImageWriter::changeKeyboard(const QString &newKeymapLayout)
@@ -3217,14 +4960,20 @@ void ImageWriter::changeKeyboard(const QString &newKeymapLayout)
 
 void ImageWriter::replaceTranslator(QTranslator *trans)
 {
-    if (_trans)
+    replaceTranslators({trans});
+}
+
+void ImageWriter::replaceTranslators(const QList<QTranslator *> &translators)
+{
+    for (QTranslator *trans : std::as_const(_translators))
     {
-        QCoreApplication::removeTranslator(_trans);
-        delete _trans;
+        QCoreApplication::removeTranslator(trans);
+        delete trans;
     }
 
-    _trans = trans;
-    QCoreApplication::installTranslator(_trans);
+    _translators = translators;
+    for (QTranslator *trans : std::as_const(_translators))
+        QCoreApplication::installTranslator(trans);
 
 #ifndef CLI_ONLY_BUILD
     if (_engine)
@@ -3325,7 +5074,7 @@ bool ImageWriter::hasMouse()
 bool ImageWriter::isScreenReaderActive() const
 {
 #ifndef CLI_ONLY_BUILD
-    return QAccessible::isActive();
+    return _screenReaderActiveCached;
 #else
     return false;
 #endif
@@ -3333,7 +5082,9 @@ bool ImageWriter::isScreenReaderActive() const
 
 bool ImageWriter::customRepo()
 {
-    return _repo.toString() != OSLIST_URL;
+    // Against the default rather than the constant, so a redirected build
+    // still reads as the ordinary repository and shows no "using data from".
+    return _repo.toString() != defaultOsListUrl().toString();
 }
 
 QString ImageWriter::customRepoHost()
@@ -3347,9 +5098,31 @@ QString ImageWriter::customRepoHost()
         return _repo.fileName();
     }
     
-    // For remote URLs, return the host in ASCII (punycode) to prevent IDN homograph attacks
-    // Also truncate very long hostnames to prevent UI issues
+    // Security: Detect IDN homograph attacks where attackers use lookalike Unicode
+    // characters (e.g., Cyrillic 'а' U+0430 looks identical to Latin 'a' U+0061)
+    // to create domains like "rаspberrypi.com" that appear legitimate.
+    //
+    // Strategy: Always display the punycode (ASCII) form of the hostname.
+    // If the domain contains non-ASCII characters, the punycode will start with
+    // "xn--" making it obvious something is unusual. For example:
+    // - "raspberrypi.com" → "raspberrypi.com" (safe, no change)
+    // - "rаspberrypi.com" (Cyrillic а) → "xn--rspberrypi-h4e.com" (suspicious)
+    
     QString host = _repo.host(QUrl::FullyEncoded);
+    
+    // Additional check: if decoded host differs from encoded, it contains IDN
+    // In this case, prepend a warning indicator
+    QString decodedHost = _repo.host(QUrl::FullyDecoded);
+    if (!decodedHost.isEmpty() && decodedHost != host) {
+        // IDN detected - the punycode form will already show "xn--" prefix
+        // Add explicit warning prefix so users know to be cautious
+        host = QStringLiteral("⚠ ") + host;
+        qWarning() << "IDN hostname detected in custom repo URL:"
+                   << "displayed as" << host
+                   << "decoded form:" << decodedHost;
+    }
+    
+    // Truncate very long hostnames to prevent UI issues
     if (host.length() > 50) {
         host = host.left(47) + QStringLiteral("...");
     }
@@ -3358,9 +5131,15 @@ QString ImageWriter::customRepoHost()
 
 bool ImageWriter::isValidRepoUrl(const QString &url) const
 {
-    // Validate: must be http/https URL ending with .json or manifest extension
+    // Validate: must be an http/https URL whose path ends with .json or the
+    // manifest extension. An optional query string and/or fragment is allowed
+    // after the extension so that pre-signed URLs (e.g. cloud blob storage with
+    // a SAS token: ".../manifest.json?sv=...&sig=...") are accepted. The path
+    // portion excludes '?' and '#' so the extension must appear before any
+    // query/fragment rather than merely somewhere in the URL.
     static const QRegularExpression repoUrlRe(
-        QStringLiteral("^https?://[^ \\t\\r\\n]+\\.(json|" MANIFEST_EXTENSION ")$"), 
+        QRegularExpression::anchoredPattern(
+            QStringLiteral("https?://[^ \\t\\r\\n?#]+\\.(json|" MANIFEST_EXTENSION ")([?#][^ \\t\\r\\n]*)?")),
         QRegularExpression::CaseInsensitiveOption);
     return repoUrlRe.match(url).hasMatch();
 }
@@ -3420,7 +5199,7 @@ void ImageWriter::onSelectedDeviceRemoved(const QString &device)
         _selectedDeviceValid = false;
 
         // If we're currently writing to this device, cancel the write immediately
-        if (_writeState == WriteState::Preparing || _writeState == WriteState::Writing || _writeState == WriteState::Verifying || _writeState == WriteState::Finalizing) {
+        if (_writeState == WriteState::Preparing || _writeState == WriteState::Writing || _writeState == WriteState::Verifying || _writeState == WriteState::Finalizing || _writeState == WriteState::Cancelling) {
             _selectedDeviceValid = false;
             qDebug() << "Cancelling write operation due to device removal";
             
@@ -3464,21 +5243,10 @@ void ImageWriter::_continueStartWriteAfterCacheVerification(bool cacheIsValid)
     // Proactive validation for local sources before spawning threads
     if (QUrl(urlstr).isLocalFile())
     {
-        const QString localPath = QUrl(urlstr).toLocalFile();
-        QFileInfo localFi(localPath);
-        if (!localFi.exists())
+        const QString err = _localSourceError(QUrl(urlstr).toLocalFile());
+        if (!err.isEmpty())
         {
-            onError(tr("Source file not found: %1").arg(localPath));
-            return;
-        }
-        if (!localFi.isFile())
-        {
-            onError(tr("Source is not a regular file: %1").arg(localPath));
-            return;
-        }
-        if (!localFi.isReadable())
-        {
-            onError(tr("Source file is not readable: %1").arg(localPath));
+            onError(err);
             return;
         }
 
@@ -3486,7 +5254,7 @@ void ImageWriter::_continueStartWriteAfterCacheVerification(bool cacheIsValid)
         // Use platform-specific write device path (e.g., rdisk on macOS for direct I/O)
         QString writeDevicePath = PlatformQuirks::getWriteDevicePath(_dst);
         try {
-            _thread = new LocalFileExtractThread(urlstr.toLatin1(), writeDevicePath.toLatin1(), _expectedHash, this);
+            _thread = createLocalFileThread(urlstr.toLatin1(), writeDevicePath.toLatin1(), _expectedHash);
         } catch (const std::bad_alloc& e) {
             _handleMemoryAllocationFailure(e.what());
             return;
@@ -3500,10 +5268,11 @@ void ImageWriter::_continueStartWriteAfterCacheVerification(bool cacheIsValid)
         // Use platform-specific write device path (e.g., rdisk on macOS for direct I/O)
         QString writeDevicePath = PlatformQuirks::getWriteDevicePath(_dst);
         try {
-            _thread = new DownloadExtractThread(urlstr.toLatin1(), writeDevicePath.toLatin1(), _expectedHash, this);
-            if (_repo.toString() == OSLIST_URL)
+            _thread = createDownloadThread(urlstr.toLatin1(), writeDevicePath.toLatin1(), _expectedHash);
+            const QByteArray endpoint = telemetryEndpoint();
+            if (_repo.toString() == OSLIST_URL && !endpoint.isEmpty())
             {
-                DownloadStatsTelemetry *tele = new DownloadStatsTelemetry(urlstr.toLatin1(), _parentCategory.toLatin1(), _osName.toLatin1(), isEmbeddedMode(), _currentLangcode, this);
+                DownloadStatsTelemetry *tele = new DownloadStatsTelemetry(urlstr.toLatin1(), _parentCategory.toLatin1(), _osName.toLatin1(), isEmbeddedMode(), _currentLangcode, this, endpoint);
                 connect(tele, SIGNAL(finished()), tele, SLOT(deleteLater()));
                 tele->start();
             }
@@ -3516,324 +5285,21 @@ void ImageWriter::_continueStartWriteAfterCacheVerification(bool cacheIsValid)
         }
     }
 
-    // Set the extract size for accurate write progress (compressed images have larger extracted size)
-    _thread->setExtractTotal(_extrLen > 0 ? _extrLen : _downloadLen);
-
-    connect(_thread, SIGNAL(success()), SLOT(onSuccess()));
-    connect(_thread, SIGNAL(error(QString)), SLOT(onError(QString)));
-    connect(_thread, SIGNAL(finalizing()), SLOT(onFinalizing()));
-    connect(_thread, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
-    // Ensure cleanup of thread pointer on finish in all paths
-    connect(_thread, &QThread::finished, this, [this]() {
-        if (_thread)
-        {
-            _thread->deleteLater();
-            _thread = nullptr;
-        }
-    });
-
-    // Connect to progress signals if this is a DownloadExtractThread
-    DownloadExtractThread *downloadThread = qobject_cast<DownloadExtractThread*>(_thread);
-    if (downloadThread) {
-        connect(downloadThread, &DownloadExtractThread::downloadProgressChanged,
-                this, &ImageWriter::downloadProgress);
-        connect(downloadThread, &DownloadExtractThread::writeProgressChanged,
-                this, &ImageWriter::writeProgress);
-        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
-                this, &ImageWriter::verifyProgress);
-        
-        // Connect async write progress signal for event-driven UI updates during WaitForPendingWrites
-        // This signal is emitted from IOCP completion callbacks, providing real-time progress
-        connect(downloadThread, &DownloadThread::asyncWriteProgress,
-                this, &ImageWriter::writeProgress, Qt::QueuedConnection);
-        
-        // Capture progress for performance stats (lightweight - just stores raw samples)
-        connect(downloadThread, &DownloadExtractThread::downloadProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordDownloadProgress(now, total);
-                });
-        connect(downloadThread, &DownloadExtractThread::decompressProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordDecompressProgress(now, total);
-                });
-        connect(downloadThread, &DownloadExtractThread::writeProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordWriteProgress(now, total);
-                });
-        connect(downloadThread, &DownloadThread::asyncWriteProgress,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordWriteProgress(now, total);
-                }, Qt::QueuedConnection);
-        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
-                this, [this](quint64 now, quint64 total){
-                    _performanceStats->recordVerifyProgress(now, total);
-                });
-        
-        // Also transition state to Verifying when verify progress first arrives
-        connect(downloadThread, &DownloadExtractThread::verifyProgressChanged,
-                this, [this](quint64 /*now*/, quint64 /*total*/){
-                    if (_writeState != WriteState::Verifying && _writeState != WriteState::Finalizing && _writeState != WriteState::Succeeded)
-                        setWriteState(WriteState::Verifying);
-                });
-        
-        // Capture ring buffer stall events for time-series correlation
-        connect(downloadThread, &DownloadExtractThread::eventRingBufferStats,
-                this, [this](qint64 timestampMs, quint32 durationMs, QString metadata){
-                    // Record as an event with explicit startMs from the stall timestamp
-                    PerformanceStats::TimedEvent event;
-                    event.type = PerformanceStats::EventType::RingBufferStarvation;
-                    event.startMs = static_cast<uint32_t>(timestampMs);
-                    event.durationMs = durationMs;
-                    event.metadata = metadata;
-                    event.success = true;
-                    event.bytesTransferred = 0;
-                    _performanceStats->addEvent(event);
-                });
-        
-        // Pipeline timing summary events (emitted at end of extraction)
-        connect(downloadThread, &DownloadExtractThread::eventPipelineDecompressionTime,
-                this, [this](quint32 totalMs, quint64 bytesDecompressed){
-                    _performanceStats->recordTransferEvent(
-                        PerformanceStats::EventType::PipelineDecompressionTime,
-                        totalMs, bytesDecompressed, true,
-                        QString("bytes: %1 MB").arg(bytesDecompressed / (1024*1024)));
-                });
-        connect(downloadThread, &DownloadExtractThread::eventPipelineRingBufferWaitTime,
-                this, [this](quint32 totalMs, quint64 bytesRead){
-                    _performanceStats->recordTransferEvent(
-                        PerformanceStats::EventType::PipelineRingBufferWaitTime,
-                        totalMs, bytesRead, true,
-                        QString("bytes: %1 MB").arg(bytesRead / (1024*1024)));
-                });
-        connect(downloadThread, &DownloadExtractThread::eventWriteRingBufferStats,
-                this, [this](quint64 producerStalls, quint64 consumerStalls, 
-                             quint64 producerWaitMs, quint64 consumerWaitMs){
-                    QString metadata = QString("producer_stalls: %1 (%2 ms); consumer_stalls: %3 (%4 ms)")
-                        .arg(producerStalls).arg(producerWaitMs)
-                        .arg(consumerStalls).arg(consumerWaitMs);
-                    // Use combined wait time as duration for the event
-                    quint32 totalWaitMs = static_cast<quint32>(producerWaitMs + consumerWaitMs);
-                    _performanceStats->recordEvent(
-                        PerformanceStats::EventType::WriteRingBufferStats,
-                        totalWaitMs, true, metadata);
-                });
-    }
-    
-    // Connect performance event signals from DownloadThread
-    connect(_thread, &DownloadThread::eventDriveUnmount,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveUnmount, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveUnmountVolumes,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveUnmountVolumes, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveDiskClean,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveDiskClean, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveRescan,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveRescan, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveOpen,
-            this, [this](quint32 durationMs, bool success, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveOpen, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventDriveAuthorization,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveAuthorization, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDriveMbrZeroing,
-            this, [this](quint32 durationMs, bool success, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DriveMbrZeroing, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventDirectIOAttempt,
-            this, [this](bool attempted, bool succeeded, bool currentlyEnabled, int errorCode, QString errorMessage){
-                QString metadata = QString("attempted: %1; succeeded: %2; currently_enabled: %3; error_code: %4; error: %5")
-                    .arg(attempted ? "yes" : "no")
-                    .arg(succeeded ? "yes" : "no")
-                    .arg(currentlyEnabled ? "yes" : "no")
-                    .arg(errorCode)
-                    .arg(errorMessage.isEmpty() ? "none" : errorMessage);
-                _performanceStats->recordEvent(PerformanceStats::EventType::DirectIOAttempt, 0, currentlyEnabled, metadata);
-                // Update systemInfo with actual direct I/O state now that we know it
-                _performanceStats->updateDirectIOEnabled(currentlyEnabled);
-            });
-    connect(_thread, &DownloadThread::eventCustomisation,
-            this, [this](quint32 durationMs, bool success, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::Customisation, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventFinalSync,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::FinalSync, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventVerify,
-            this, [this](quint32 durationMs, bool success, QByteArray writeHash, QByteArray verifyHash){
-                QString metadata = QString("Post-write verification; writeHash: %1; verifyHash: %2")
-                    .arg(QString::fromLatin1(writeHash), QString::fromLatin1(verifyHash));
-                _performanceStats->recordEvent(PerformanceStats::EventType::HashComputation, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventPeriodicSync,
-            this, [this](quint32 durationMs, bool success, quint64 bytesWritten){
-                QString metadata = QString("at %1 MB").arg(bytesWritten / (1024 * 1024));
-                _performanceStats->recordEvent(PerformanceStats::EventType::PeriodicSync, durationMs, success, metadata);
-            });
-    connect(_thread, &DownloadThread::eventImageExtraction,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::ImageExtraction, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventPartitionTableWrite,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::PartitionTableWrite, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventFatPartitionSetup,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::FatPartitionSetup, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDeviceClose,
-            this, [this](quint32 durationMs, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DeviceClose, durationMs, success);
-            });
-    connect(_thread, &DownloadThread::eventDeviceIOTimeout,
-            this, [this](quint32 pendingWrites, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DeviceIOTimeout, 
-                    30000, false, QString("pending=%1; %2").arg(pendingWrites).arg(metadata));
-            });
-    connect(_thread, &DownloadThread::eventQueueDepthReduction,
-            this, [this](int oldDepth, int newDepth, int pendingWrites){
-                _performanceStats->recordEvent(PerformanceStats::EventType::QueueDepthReduction, 0, true,
-                    QString("depth=%1->%2; pending=%3").arg(oldDepth).arg(newDepth).arg(pendingWrites));
-            });
-    connect(_thread, &DownloadThread::eventDrainAndHotSwap,
-            this, [this](quint32 durationMs, int pendingBefore, bool success){
-                _performanceStats->recordEvent(PerformanceStats::EventType::DrainAndHotSwap, durationMs, success,
-                    QString("pending=%1").arg(pendingBefore));
-            });
-    connect(_thread, &DownloadThread::syncFallbackActivated,
-            this, [this](QString reason){
-                _performanceStats->recordEvent(PerformanceStats::EventType::SyncFallbackActivated, 0, true, reason);
-                emit operationWarning(reason);
-            });
-    connect(_thread, &DownloadThread::requestWriteRestart,
-            this, &ImageWriter::restartWrite);
-    connect(_thread, &DownloadThread::eventNetworkRetry,
-            this, [this](quint32 sleepMs, QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::NetworkRetry, sleepMs, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventNetworkConnectionStats,
-            this, [this](QString metadata){
-                _performanceStats->recordEvent(PerformanceStats::EventType::NetworkConnectionStats, 0, true, metadata);
-            });
-    
-    // Write timing breakdown signals (for detailed hypothesis testing)
-    connect(_thread, &DownloadThread::eventWriteTimingBreakdown,
-            this, [this](quint32 totalWriteOps, quint64 totalSyscallMs, quint64 totalPreHashWaitMs,
-                         quint64 totalPostHashWaitMs, quint64 totalSyncMs, quint32 syncCount){
-                QString metadata = QString("writeOps: %1; syscallMs: %2; preHashWaitMs: %3; postHashWaitMs: %4; syncMs: %5; syncCount: %6")
-                    .arg(totalWriteOps).arg(totalSyscallMs).arg(totalPreHashWaitMs)
-                    .arg(totalPostHashWaitMs).arg(totalSyncMs).arg(syncCount);
-                // Use total time (syscall + hash waits) as duration
-                quint32 totalMs = static_cast<quint32>(totalSyscallMs + totalPreHashWaitMs + totalPostHashWaitMs);
-                _performanceStats->recordEvent(PerformanceStats::EventType::WriteTimingBreakdown, totalMs, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventWriteSizeDistribution,
-            this, [this](quint32 minSizeKB, quint32 maxSizeKB, quint32 avgSizeKB, quint64 totalBytes, quint32 writeCount){
-                QString metadata = QString("minKB: %1; maxKB: %2; avgKB: %3; totalBytes: %4; count: %5")
-                    .arg(minSizeKB).arg(maxSizeKB).arg(avgSizeKB).arg(totalBytes).arg(writeCount);
-                _performanceStats->recordEvent(PerformanceStats::EventType::WriteSizeDistribution, 0, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventWriteAfterSyncImpact,
-            this, [this](quint32 avgThroughputBeforeSyncKBps, quint32 avgThroughputAfterSyncKBps, quint32 sampleCount){
-                QString metadata = QString("beforeSyncKBps: %1; afterSyncKBps: %2; samples: %3")
-                    .arg(avgThroughputBeforeSyncKBps).arg(avgThroughputAfterSyncKBps).arg(sampleCount);
-                // Calculate the impact percentage (positive = degradation after sync)
-                int impactPercent = 0;
-                if (avgThroughputBeforeSyncKBps > 0) {
-                    impactPercent = static_cast<int>(100 * (static_cast<int>(avgThroughputBeforeSyncKBps) - static_cast<int>(avgThroughputAfterSyncKBps)) / static_cast<int>(avgThroughputBeforeSyncKBps));
-                }
-                metadata += QString("; impactPercent: %1").arg(impactPercent);
-                _performanceStats->recordEvent(PerformanceStats::EventType::WriteAfterSyncImpact, 0, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventAsyncIOConfig,
-            this, [this](bool enabled, bool supported, int queueDepth, quint32 pendingAtEnd){
-                QString metadata = QString("enabled: %1; supported: %2; queueDepth: %3; pendingAtEnd: %4")
-                    .arg(enabled).arg(supported).arg(queueDepth).arg(pendingAtEnd);
-                _performanceStats->recordEvent(PerformanceStats::EventType::AsyncIOConfig, 0, true, metadata);
-            });
-    connect(_thread, &DownloadThread::eventAsyncIOTiming,
-            this, [this](quint32 totalMs, quint64 bytesWritten, quint32 writeCount){
-                QString metadata = QString("wallClockMs: %1; bytesWritten: %2 MB; writeCount: %3")
-                    .arg(totalMs).arg(bytesWritten / (1024*1024)).arg(writeCount);
-                _performanceStats->recordTransferEvent(
-                    PerformanceStats::EventType::AsyncIOTiming,
-                    totalMs, bytesWritten, true, metadata);
-            });
-    
-    // Forward bottleneck state to QML for UI feedback
-    connect(_thread, &DownloadThread::bottleneckStateChanged,
-            this, [this](DownloadThread::BottleneckState state, quint32 throughputKBps){
-                QString statusText;
-                switch (state) {
-                    case DownloadThread::BottleneckState::None:
-                        statusText = "";
-                        break;
-                    case DownloadThread::BottleneckState::Network:
-                        statusText = tr("Limited by download speed");
-                        break;
-                    case DownloadThread::BottleneckState::Decompression:
-                        statusText = tr("Limited by decompression speed");
-                        break;
-                    case DownloadThread::BottleneckState::Storage:
-                        statusText = tr("Limited by storage device speed");
-                        break;
-                    case DownloadThread::BottleneckState::Verifying:
-                        statusText = tr("Verifying written data");
-                        break;
-                }
-                emit bottleneckStatusChanged(statusText, throughputKBps);
-            });
-
-    _thread->setVerifyEnabled(_verifyEnabled);
-    _thread->setUserAgent(QString("Mozilla/5.0 rpi-imager/%1").arg(staticVersion()).toUtf8());
-    qDebug() << "_continueStartWrite: Passing to thread - initFormat:" << _initFormat << "cloudinit empty:" << _cloudinit.isEmpty() << "cloudinitNetwork empty:" << _cloudinitNetwork.isEmpty();
-    _thread->setImageCustomisation(_config, _cmdline, _firstrun, _cloudinit, _cloudinitNetwork, _initFormat, _advancedOptions);
-    
-    // Pass debug options to the thread
-    _thread->setDebugDirectIO(_debugDirectIO);
-    _thread->setDebugPeriodicSync(_debugPeriodicSync);
-    _thread->setDebugVerboseLogging(_debugVerboseLogging);
-    // Disable async I/O if forced to sync mode (due to previous recovery)
-    _thread->setDebugAsyncIO(_debugAsyncIO && !_forceSyncMode);
-    if (_forceSyncMode) {
-        qDebug() << "Compatibility mode active - using synchronous I/O";
-    }
-    _thread->setDebugAsyncQueueDepth(_debugAsyncQueueDepth);
-    _thread->setDebugIPv4Only(_debugIPv4Only);
-    _thread->setDebugSkipEndOfDevice(_debugSkipEndOfDevice);
+    _configureWriteThread();
 
     // Handle caching setup for downloads using CacheManager
     // Only set up caching when we're downloading (not using cached file as source)
+    //
+    // startWrite() asks this differently -- !QUrl(urlstr).isLocalFile() rather
+    // than !cacheIsValid -- and the two disagree in one reachable case: a
+    // local source with an expected hash, which the CLI allows
+    // (`--sha256 <hash> /path/image.img`), where a stale cache for that hash
+    // sends us here with cacheIsValid false and urlstr still pointing at the
+    // user's own file. This branch then sets up a download cache for a file
+    // already on disk and copies it into the cache for nothing.
     if (!_expectedHash.isEmpty() && !cacheIsValid)
     {
-        // Use CacheManager to setup cache for download
-        QString cacheFilePath;
-        if (_cacheManager->setupCacheForDownload(_expectedHash, _downloadLen, cacheFilePath))
-        {
-            qDebug() << "Setting up cache file for download:" << cacheFilePath;
-            _thread->setCacheFile(cacheFilePath, _downloadLen);
-            // Connect to CacheManager for cache updates (pass both hashes correctly)
-            connect(_thread, &DownloadThread::cacheFileHashUpdated,
-                    this, [this](const QByteArray& cacheFileHash, const QByteArray& imageHash) {
-                        qDebug() << "DownloadThread cache update - cacheFileHash:" << cacheFileHash << "imageHash:" << imageHash;
-                        // Update cache with both uncompressed hash (imageHash) and compressed hash (cacheFileHash)
-                        _cacheManager->updateCacheFile(imageHash, cacheFileHash);
-                    });
-        }
-        else
-        {
-            qDebug() << "Cache setup failed or disabled - proceeding without caching";
-        }
+        _attachDownloadCache();
     }
     else if (cacheIsValid)
     {
@@ -3841,196 +5307,109 @@ void ImageWriter::_continueStartWriteAfterCacheVerification(bool cacheIsValid)
     }
 
     // Start the actual write operation
-    if (_multipleFilesInZip)
-    {
-        static_cast<DownloadExtractThread *>(_thread)->enableMultipleFileExtraction();
-        DriveFormatThread *dft = new DriveFormatThread(_dst.toLatin1(), this);
-        connect(dft, SIGNAL(success()), _thread, SLOT(start()));
-        connect(dft, SIGNAL(error(QString)), SLOT(onError(QString)));
-        connect(dft, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
-        connect(dft, &DriveFormatThread::eventDriveFormat,
-                this, [this](quint32 durationMs, bool success){
-                    _performanceStats->recordEvent(PerformanceStats::EventType::DriveFormat, durationMs, success);
-                });
-        dft->start();
-        setWriteState(WriteState::Writing);
-    }
-    else
-    {
-        _thread->start();
-        setWriteState(WriteState::Writing);
-    }
-
-    startProgressPolling();
+    _startConfiguredWrite();
 }
 
-void MountUtilsLog(std::string msg) {
-    Q_UNUSED(msg)
-    //qDebug() << "mountutils:" << msg.c_str();
+ImageWriter::RebootPath ImageWriter::rebootPathFor(bool embedded)
+{
+    return embedded ? RebootPath::KernelCallThenQuit : RebootPath::ExternalCommand;
 }
 
 void ImageWriter::reboot()
 {
+    if (sandboxRefuses("rebooting"))
+        return;
     qDebug() << "Rebooting system.";
-    (void)system("reboot");
+    if (rebootPathFor(isEmbeddedMode()) == RebootPath::KernelCallThenQuit) {
+#ifdef Q_OS_LINUX
+        ::sync();
+        ::reboot(RB_AUTOBOOT);
+        // Only reached if the kernel refused.
+        qWarning() << "reboot(RB_AUTOBOOT) failed:" << strerror(errno)
+                   << "- quitting so init reboots";
+#endif
+        QCoreApplication::quit();
+        return;
+    }
+
+    const int rc = QProcess::execute(QStringLiteral("/sbin/reboot"), QStringList());
+    if (rc != 0)
+        qWarning() << "/sbin/reboot did not run cleanly, result" << rc;
+}
+
+bool ImageWriter::isHttpUrl(const QUrl &url)
+{
+    /* A page, and nothing else. The opener hands the address to the desktop,
+     * which picks a handler by scheme: file: reaches a file manager, and the
+     * platforms each keep schemes that reach something worse. Not every
+     * address here is ours -- an OS list entry names its own page, and the
+     * update check names a release -- so the scheme is checked rather than
+     * assumed, and the host has to be there for it to be a page at all.
+     */
+    if (!url.isValid() || url.isRelative() || url.host().isEmpty())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    return scheme == QLatin1String("http") || scheme == QLatin1String("https");
 }
 
 void ImageWriter::openUrl(const QUrl &url)
 {
     qDebug() << "Opening URL:" << url.toString();
 
-    bool success = false;
+    if (!isHttpUrl(url)) {
+        qWarning() << "Refusing to open URL that is not a web page:" << url.scheme();
+        return;
+    }
+    if (sandboxRefuses("opening a URL"))
+        return;
 
-#ifdef Q_OS_LINUX
-    // Use xdg-open on Linux (including AppImage environments)
-    // When running with elevated privileges (sudo/pkexec), we need to run xdg-open
-    // as the original user, not as root, so it can access the user's desktop session
-    if (::geteuid() == 0) {
-        // Running as root - use pkexec to run xdg-open as the original user
-        // Determine the original user's UID and username
-        uid_t targetUid = 0;
-        QString targetUsername;
-        
-        // Check if we were invoked via pkexec or sudo
-        const char* pkexecUid = ::getenv("PKEXEC_UID");
-        const char* sudoUid = ::getenv("SUDO_UID");
-        
-        if (pkexecUid) {
-            // Running under pkexec
-            targetUid = static_cast<uid_t>(::atoi(pkexecUid));
-        } else if (sudoUid) {
-            // Running under sudo
-            targetUid = static_cast<uid_t>(::atoi(sudoUid));
-        } else if (::getuid() != ::geteuid()) {
-            // Running under sudo but SUDO_UID not set - use real UID
-            targetUid = ::getuid();
-        }
-        
-        if (targetUid != 0) {
-            // Look up the username for this UID
-            struct passwd* pw = ::getpwuid(targetUid);
-            if (pw && pw->pw_name) {
-                targetUsername = QString::fromUtf8(pw->pw_name);
-            }
-        }
-        
-        if (!targetUsername.isEmpty()) {
-            // Use runuser to run xdg-open as the original user
-            // runuser is better than pkexec --user because it preserves environment variables
-            // and doesn't require authentication when already running as root
-            // We need to pass the D-Bus session bus address and other environment variables
-            // so xdg-open can connect to the user's desktop session
-            
-            // Get environment variables needed for xdg-open to work
-            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-            
-            // Preserve critical environment variables for D-Bus and display
-            QString dbusSessionAddress = env.value("DBUS_SESSION_BUS_ADDRESS");
-            QString xdgRuntimeDir = env.value("XDG_RUNTIME_DIR");
-            QString display = env.value("DISPLAY");
-            QString waylandDisplay = env.value("WAYLAND_DISPLAY");
-            QString xauthority = env.value("XAUTHORITY");
-            
-            // Build environment for the child process
-            QProcessEnvironment childEnv;
-            if (!dbusSessionAddress.isEmpty()) {
-                childEnv.insert("DBUS_SESSION_BUS_ADDRESS", dbusSessionAddress);
-            }
-            if (!xdgRuntimeDir.isEmpty()) {
-                childEnv.insert("XDG_RUNTIME_DIR", xdgRuntimeDir);
-            }
-            if (!display.isEmpty()) {
-                childEnv.insert("DISPLAY", display);
-            }
-            if (!waylandDisplay.isEmpty()) {
-                childEnv.insert("WAYLAND_DISPLAY", waylandDisplay);
-            }
-            if (!xauthority.isEmpty()) {
-                childEnv.insert("XAUTHORITY", xauthority);
-            }
-            
-            // Use runuser with environment variables passed via env command
-            // Format: runuser -u <username> -- env VAR=value ... xdg-open <url>
-            QStringList runuserArgs;
-            runuserArgs << "-u" << targetUsername << "--";
-            
-            // Build env command with all necessary variables
-            QStringList envArgs;
-            envArgs << "env";
-            if (!dbusSessionAddress.isEmpty()) {
-                envArgs << QString("DBUS_SESSION_BUS_ADDRESS=%1").arg(dbusSessionAddress);
-            }
-            if (!xdgRuntimeDir.isEmpty()) {
-                envArgs << QString("XDG_RUNTIME_DIR=%1").arg(xdgRuntimeDir);
-            }
-            if (!display.isEmpty()) {
-                envArgs << QString("DISPLAY=%1").arg(display);
-            }
-            if (!waylandDisplay.isEmpty()) {
-                envArgs << QString("WAYLAND_DISPLAY=%1").arg(waylandDisplay);
-            }
-            if (!xauthority.isEmpty()) {
-                envArgs << QString("XAUTHORITY=%1").arg(xauthority);
-            }
-            envArgs << "xdg-open" << url.toString();
-            
-            runuserArgs << envArgs;
-            
-            success = PlatformQuirks::launchDetached("runuser", runuserArgs);
-            if (!success) {
-                qWarning() << "Failed to start runuser xdg-open process, falling back to pkexec";
-                // Fallback to pkexec if runuser fails (might not be available on all systems)
-                QStringList pkexecArgs;
-                pkexecArgs << "--user" << targetUsername << "xdg-open" << url.toString();
-                success = PlatformQuirks::launchDetached("pkexec", pkexecArgs);
-                if (!success) {
-                    qWarning() << "Failed to start pkexec xdg-open process";
-                } else {
-                    qDebug() << "Started pkexec xdg-open";
-                }
-            } else {
-                qDebug() << "Started runuser xdg-open";
-            }
-        } else {
-            qWarning() << "Could not determine original user for xdg-open";
-            success = false;
-        }
-    } else {
-        // Not running as root - launch detached to avoid blocking
-        success = PlatformQuirks::launchDetached("xdg-open", QStringList() << url.toString());
-        if (!success) {
-            qWarning() << "Failed to start xdg-open process";
-        } else {
-            qDebug() << "Started xdg-open";
-        }
+    // Platform-native URL launching lives in the PAL (PlatformQuirks). It
+    // returns false when it cannot — or deliberately will not — open the URL
+    // itself (e.g. xdg-open is missing, or Windows defers to Qt to avoid
+    // passing the URL through a shell), in which case we fall back to Qt's
+    // cross-platform opener below.
+    if (PlatformQuirks::openUrlExternally(url)) {
+        return;
     }
-#elif defined(Q_OS_DARWIN)
-    // Use open on macOS
-    success = PlatformQuirks::launchDetached("open", QStringList() << url.toString());
-    if (!success) {
-        qWarning() << "Failed to start open process";
-    } else {
-        qDebug() << "Started open";
-    }
-#elif defined(Q_OS_WIN)
-    // Use start on Windows
-    success = PlatformQuirks::launchDetached("cmd", QStringList() << "/c" << "start" << url.toString());
-    if (!success) {
-        qWarning() << "Failed to start cmd /c start process";
-    } else {
-        qDebug() << "Started cmd /c start";
-    }
-#endif
 
-    // Fallback to Qt's method if platform command failed or platform is unsupported
-    if (!success) {
 #ifndef CLI_ONLY_BUILD
-        qDebug() << "Falling back to QDesktopServices::openUrl";
-        QDesktopServices::openUrl(url);
+    qDebug() << "Falling back to QDesktopServices::openUrl";
+    QDesktopServices::openUrl(url);
 #else
-        qWarning() << "Unable to open URL in CLI mode:" << url.toString();
+    qWarning() << "Unable to open URL in CLI mode:" << url.toString();
 #endif
-    }
+}
+
+void ImageWriter::announceToScreenReader(const QString &message)
+{
+#ifndef CLI_ONLY_BUILD
+    /* A write takes minutes and moves nothing: the percentage lives in a
+     * label the user is not on, and a reader speaks what the user moved to.
+     * So the progress the sighted user watches is, to everyone else, silence
+     * until the machine finishes.
+     *
+     * An announcement is the one event that asks for something to be read
+     * out where the user already is. Polite, so it waits for whatever is
+     * being spoken rather than cutting across it.
+     *
+     * Nothing is built when nothing is listening, so an ordinary run pays
+     * for none of this.
+     */
+    if (message.isEmpty() || !QAccessible::isActive())
+        return;
+
+    QObject *target = QGuiApplication::focusWindow();
+    if (!target)
+        target = QGuiApplication::focusObject();
+    if (!target)
+        return;
+
+    QAccessibleAnnouncementEvent ev(target, message);
+    ev.setPoliteness(QAccessible::AnnouncementPoliteness::Polite);
+    QAccessible::updateAccessibility(&ev);
+#else
+    Q_UNUSED(message)
+#endif
 }
 
 bool ImageWriter::verifyAuthKey(const QString &s, bool strict) const
@@ -4039,7 +5418,10 @@ bool ImageWriter::verifyAuthKey(const QString &s, bool strict) const
     static const QRegularExpression base58OnlyRe(QStringLiteral("^[1-9A-HJ-NP-Za-km-z]+$"));
 
     // Required prefix
-    bool hasPrefix = s.startsWith(QStringLiteral("rpuak_")) || s.startsWith(QStringLiteral("rpoak_"));
+    // rpdev_ is an access token from the device-code sign-in, which writes
+    // state.json rather than auth.key; the exact length below is for keys.
+    const bool isDeviceToken = s.startsWith(QStringLiteral("rpdev_"));
+    bool hasPrefix = isDeviceToken || s.startsWith(QStringLiteral("rpuak_")) || s.startsWith(QStringLiteral("rpoak_"));
     if (!hasPrefix)
         return false;
 
@@ -4049,7 +5431,7 @@ bool ImageWriter::verifyAuthKey(const QString &s, bool strict) const
     if (payload.isEmpty() || !base58Match)
         return false;
 
-    if (strict) {
+    if (strict && !isDeviceToken) {
         // Exactly 24 Base58 chars today → total length 30
         return payload.size() == 24;
     } else {
@@ -4088,7 +5470,9 @@ void ImageWriter::handleIncomingUrl(const QUrl &url)
             QFileInfo fi(localPath);
             if (fi.isFile() && fi.isReadable()) {
                 qDebug() << "Local manifest file opened:" << localPath;
-                emit repositoryUrlReceived(url.toString());
+                // Local files are trusted (user explicitly opened them) — load directly
+                // without a confirmation dialog, consistent with --repo CLI behavior.
+                refreshOsListFrom(url);
                 return;
             } else {
                 qWarning() << "Cannot read manifest file:" << localPath;
@@ -4125,12 +5509,54 @@ void ImageWriter::handleIncomingUrl(const QUrl &url)
     }
 }
 
+void ImageWriter::startConnectDeviceSignIn()
+{
+    if (!_connectDeviceSignIn) {
+        _connectDeviceSignIn = new ConnectDeviceSignIn(
+            QStringLiteral(CONNECT_DEVICE_CLIENT_ID), QString(), {}, this);
+        connect(_connectDeviceSignIn, &ConnectDeviceSignIn::codeReady, this,
+                [this](const QString &userCode, const QString &uri, int expiresInSecs) {
+            emit connectDeviceCodeReady(rpi_connect::displayUserCode(userCode), uri, expiresInSecs);
+        });
+        connect(_connectDeviceSignIn, &ConnectDeviceSignIn::signedIn, this,
+                [this](const QString &, const QString &token) {
+            overwriteConnectToken(token);
+        });
+        connect(_connectDeviceSignIn, &ConnectDeviceSignIn::failed,
+                this, &ImageWriter::connectDeviceSignInFailed);
+    }
+    _connectDeviceSignIn->start();
+}
+
+void ImageWriter::cancelConnectDeviceSignIn()
+{
+    if (_connectDeviceSignIn)
+        _connectDeviceSignIn->cancel();
+}
+
+QVariantMap ImageWriter::qrCode(const QString &text) const
+{
+    using qrcodegen::QrCode;
+    const QByteArray utf8 = text.toUtf8();
+    const QrCode qr = QrCode::encodeText(utf8.constData(), QrCode::Ecc::MEDIUM);
+    const int size = qr.getSize();
+    QString modules;
+    modules.reserve(size * size);
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x)
+            modules.append(qr.getModule(x, y) ? QLatin1Char('1') : QLatin1Char('0'));
+    return { { QStringLiteral("size"), size }, { QStringLiteral("modules"), modules } };
+}
+
 void ImageWriter::overwriteConnectToken(const QString &token)
 {
     // Ephemeral session-only Connect token (never persisted)
     _piConnectToken = token;
+    // User-supplied (typed / pasted / browser-callback) — clear the
+    // org-minted bit so discardOrgMintedConnectToken() leaves it alone.
+    _piConnectTokenIsOrgMinted = false;
     emit connectTokenReceived(token);
-    
+
     // Bring the window to the foreground on Windows when token is received
     bringWindowToForeground();
 }
@@ -4143,7 +5569,20 @@ QString ImageWriter::getRuntimeConnectToken() const
 void ImageWriter::clearConnectToken()
 {
     _piConnectToken.clear();
-    emit connectTokenCleared();
+    _piConnectTokenIsOrgMinted = false;
+    // Consumed, not invalidated: this runs on a successful write, and what
+    // the user configured is what was written.
+    emit connectTokenCleared(false);
+}
+
+void ImageWriter::discardOrgMintedConnectToken()
+{
+    if (!_piConnectTokenIsOrgMinted)
+        return;
+    qDebug() << "Connect: discarding org-minted auth key (storage / OS changed)";
+    _piConnectToken.clear();
+    _piConnectTokenIsOrgMinted = false;
+    emit connectTokenCleared(true);
 }
 
 bool ImageWriter::isElevatableBundle()
@@ -4163,6 +5602,8 @@ bool ImageWriter::installElevationPolicy()
 
 void ImageWriter::restartWithElevatedPrivileges()
 {
+    if (sandboxRefuses("restarting elevated"))
+        return;
     // Pass through --log-file if present
     QStringList extraArgs;
     QStringList appArgs = QCoreApplication::arguments();
@@ -4198,6 +5639,12 @@ bool ImageWriter::exportPerformanceData()
     if (!_performanceStats->hasData()) {
         qDebug() << "No performance data to export";
         return false;
+    }
+    
+    // Warn if there's no imaging session data (only background events)
+    if (!_performanceStats->hasImagingData()) {
+        qWarning() << "Performance data contains no imaging session - data may have been exported"
+                   << "before a write operation or after app restart";
     }
     
     // Generate default filename with timestamp
@@ -4269,6 +5716,34 @@ bool ImageWriter::exportPerformanceDataToFile(const QString &filePath)
 #endif
 }
 
+// The Raspberry Pi Connect organisation credentials this write should
+// register the device under, or false when it should register none.
+//
+// Both conditions have to hold. The key alone is not enough: someone who
+// turned "Raspberry Pi Connect for Organisations" off in App Options has
+// said they do not want devices registered, and the stored key is still
+// there because turning the feature off does not erase it. Registering
+// anyway would enrol a device with an organisation the person holding the
+// card did not choose.
+bool ImageWriter::_connectOrgRegistrationForWrite(QString &apiKey,
+                                                  QString &description) const
+{
+    apiKey.clear();
+    description.clear();
+
+    if (!_settings.value(QStringLiteral("connect_org_enabled")).toBool())
+        return false;
+
+    const QString storedKey =
+        _secrets.value(QStringLiteral("connect_org_api_key")).toString();
+    if (storedKey.isEmpty())
+        return false;
+
+    apiKey = storedKey;
+    description = _settings.value(QStringLiteral("connect_org_description")).toString();
+    return true;
+}
+
 void ImageWriter::_handleMemoryAllocationFailure(const char* what)
 {
     qDebug() << "Memory allocation failed during write setup:" << what;
@@ -4290,6 +5765,199 @@ void ImageWriter::_handleMemoryAllocationFailure(const char* what)
     setWriteState(WriteState::Failed);
     _performanceStats->endSession(false, "Memory allocation failure");
     emit error(errorMsg);
+}
+
+// ---------------------------------------------------------------------------
+// Privileged-helper state (macOS SMAppService)
+//
+// Refresh queries the PAL's helper status and translates the backend's
+// HelperState enum into the QML-facing PrivilegedHelperState enum.
+// Non-macOS platforms (and macOS pre-13 fallback to authopen) always
+// report Ready - those elevation models don't have an equivalent
+// "user must approve in Settings" gate.
+// ---------------------------------------------------------------------------
+void ImageWriter::refreshPrivilegedHelperState()
+{
+    PrivilegedHelperState newState = PrivilegedHelperState::Ready;
+    auto& w = ::rpi_imager::getProcessPrivilegedWriter();
+#ifdef Q_OS_DARWIN
+    auto status = w.queryHelperStatus();
+    if (!status.ok) {
+        newState = PrivilegedHelperState::Unknown;
+    } else {
+        using HS = rpi_imager::privileged::proto::HelperState;
+        switch (status.value.state()) {
+            case HS::HELPER_STATE_INSTALLED_READY:
+                newState = PrivilegedHelperState::Ready;
+                break;
+            case HS::HELPER_STATE_NOT_INSTALLED:
+                newState = PrivilegedHelperState::NeedsInstall;
+                break;
+            case HS::HELPER_STATE_INSTALLED_DISABLED:
+                newState = PrivilegedHelperState::NeedsApproval;
+                break;
+            case HS::HELPER_STATE_INSTALLED_UNRESPONSIVE:
+                newState = PrivilegedHelperState::NeedsRepair;
+                break;
+            case HS::HELPER_STATE_VERSION_MISMATCH:
+                newState = PrivilegedHelperState::NeedsInstall;
+                break;
+            default:
+                newState = PrivilegedHelperState::Unknown;
+                break;
+        }
+    }
+    // A registration left by a build since replaced is one macOS cannot
+    // start. Once, unasked: each probe makes launchd try the helper again,
+    // so repeating this on a timer would only spin it.
+    if (newState == PrivilegedHelperState::NeedsRepair && !_helperRepairTried) {
+        _helperRepairTried = true;
+        qDebug() << "Privileged helper enabled but silent; registering it afresh";
+        repairPrivilegedHelper();
+        return;
+    }
+    // If the backend isn't the XPC helper (e.g. user opted into
+    // legacy authopen via RPI_IMAGER_USE_LEGACY_AUTHOPEN=1), nothing
+    // to manage at the UI level.
+    if (w.backend() != rpi_imager::privileged::BackendKind::MacOSXpc) {
+        newState = PrivilegedHelperState::Unavailable;
+    }
+#elif defined(Q_OS_LINUX) || defined(Q_OS_WIN)
+    using BK = rpi_imager::privileged::BackendKind;
+    const auto kind = w.backend();
+    if (kind == BK::LinuxPolkit || kind == BK::WindowsUac) {
+        auto status = w.queryHelperStatus();
+        if (!status.ok) {
+            newState = PrivilegedHelperState::Unknown;
+        } else {
+            using HS = rpi_imager::privileged::proto::HelperState;
+            switch (status.value.state()) {
+                case HS::HELPER_STATE_INSTALLED_READY:
+                    newState = PrivilegedHelperState::Ready;
+                    break;
+                case HS::HELPER_STATE_NOT_INSTALLED:
+                    newState = PrivilegedHelperState::NeedsInstall;
+                    break;
+                case HS::HELPER_STATE_VERSION_MISMATCH:
+                    newState = PrivilegedHelperState::NeedsInstall;
+                    break;
+                default:
+                    newState = PrivilegedHelperState::Unknown;
+                    break;
+            }
+        }
+    } else {
+        newState = PrivilegedHelperState::Unavailable;
+    }
+#endif
+    if (_privilegedHelperState != newState) {
+        _privilegedHelperState = newState;
+        emit privilegedHelperStateChanged();
+    }
+}
+
+#ifdef Q_OS_DARWIN
+namespace rpi_imager { void OpenLoginItemsSettings(); }
+#endif
+
+bool ImageWriter::fullDiskAccessDenied()
+{
+#ifdef Q_OS_DARWIN
+    static const QRegularExpression wholeDisk(QStringLiteral("^/dev/r?disk(\\d+)$"));
+    const auto m = wholeDisk.match(_dst);
+    auto& w = ::rpi_imager::getProcessPrivilegedWriter();
+    if (!m.hasMatch() || _privilegedHelperState != PrivilegedHelperState::Ready
+        || w.backend() != ::rpi_imager::privileged::BackendKind::MacOSXpc)
+        return false;
+    const auto r = w.probeDeviceAccess(
+        QStringLiteral("/dev/rdisk%1").arg(m.captured(1)).toStdString());
+    // Only the privacy refusal; anything else is left to the write to report.
+    return !r.ok && r.error.kernel_errno() == EPERM;
+#else
+    return false;
+#endif
+}
+
+void ImageWriter::openFullDiskAccessSettings()
+{
+    if (sandboxRefuses("opening System Settings"))
+        return;
+#ifdef Q_OS_DARWIN
+    QDesktopServices::openUrl(QUrl(QStringLiteral(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")));
+#endif
+}
+
+void ImageWriter::openLoginItemsSettings()
+{
+    if (sandboxRefuses("opening System Settings"))
+        return;
+#ifdef Q_OS_DARWIN
+    // Routes via SMAppService.openSystemSettingsLoginItems on macOS 13+,
+    // which Apple maintains across pane renames - the x-apple.systempreferences
+    // URLs have been unreliable since System Preferences became System Settings.
+    rpi_imager::OpenLoginItemsSettings();
+#endif
+}
+
+QString ImageWriter::installPrivilegedHelper()
+{
+    if (sandboxRefuses("installing the privileged helper"))
+        return {};
+    using BK = ::rpi_imager::privileged::BackendKind;
+    QString failure;
+    auto& w = ::rpi_imager::getProcessPrivilegedWriter();
+    const auto kind = w.backend();
+    // On Windows and Linux this starts the helper, with its UAC or polkit
+    // prompt; on macOS it registers it.
+    if (kind == BK::MacOSXpc || kind == BK::WindowsUac || kind == BK::LinuxPolkit) {
+        auto r = w.installHelper();
+        if (!r.ok) {
+            failure = QString::fromStdString(r.error.detail());
+            qDebug() << "installPrivilegedHelper:" << failure;
+        }
+    }
+    refreshPrivilegedHelperState();
+    // macOS's register() also fails when it has only queued the helper for
+    // the user's approval; that state is progress, not failure.
+    if (_privilegedHelperState == PrivilegedHelperState::Ready
+        || _privilegedHelperState == PrivilegedHelperState::NeedsApproval
+        || _privilegedHelperState == PrivilegedHelperState::Unavailable)
+        return {};
+    if (failure.isEmpty())
+        failure = tr("the helper did not respond.");
+    return tr("The privileged helper could not be started: %1").arg(failure);
+}
+
+QString ImageWriter::repairPrivilegedHelper()
+{
+    if (sandboxRefuses("repairing the privileged helper"))
+        return {};
+    _helperRepairTried = true;
+    auto& w = ::rpi_imager::getProcessPrivilegedWriter();
+    QString failure;
+    if (w.backend() == ::rpi_imager::privileged::BackendKind::MacOSXpc) {
+        auto removed = w.uninstallHelper();
+        if (!removed.ok)
+            qDebug() << "repairPrivilegedHelper:" << QString::fromStdString(removed.error.detail());
+        // launchd takes a moment to let go of the old job, and refuses the
+        // new one until it has.
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            auto added = w.installHelper();
+            failure = added.ok ? QString() : QString::fromStdString(added.error.detail());
+            if (added.ok)
+                break;
+            QThread::msleep(300);
+        }
+    }
+    refreshPrivilegedHelperState();
+    if (_privilegedHelperState == PrivilegedHelperState::Ready
+        || _privilegedHelperState == PrivilegedHelperState::NeedsApproval
+        || _privilegedHelperState == PrivilegedHelperState::Unavailable)
+        return {};
+    if (failure.isEmpty())
+        failure = tr("the helper still did not respond.");
+    return tr("The privileged helper could not be repaired: %1").arg(failure);
 }
 
 void ImageWriter::_handleSetupException(const char* what)

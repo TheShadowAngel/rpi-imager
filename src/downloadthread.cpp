@@ -4,14 +4,22 @@
  */
 
 #include "downloadthread.h"
+
+#include <QCoreApplication>
 #include "aligned_buffer.h"
+#include <algorithm>
+#include <cstring>
 #include "config.h"
+#include "cmdline_params.h"
+#include "config_txt_merge.h"
 #include "devicewrapper.h"
 #include "devicewrapperfatpartition.h"
 #include "systemmemorymanager.h"
 #include "timeout_utils.h"
-#include "dependencies/mountutils/src/mountutils.hpp"
-#include "dependencies/drivelist/src/drivelist.hpp"
+#include "platformquirks.h"
+#include "privileged_io_glue.h"
+#include "privileged_io/privileged_writer.h"
+#include "drivelist/drivelist.h"
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -43,14 +51,9 @@
 
 #include "imageadvancedoptions.h"
 #include "secureboot.h"
-#include "platformquirks.h"
 #include "curlnetworkconfig.h"
+#include "fastboot/sparse_encoder.h"  // isBlockZero()
 #include <QTemporaryDir>
-
-#ifdef Q_OS_LINUX
-#include <sys/ioctl.h>
-#include <linux/fs.h>
-#endif
 
 using namespace std;
 
@@ -64,6 +67,57 @@ using rpi_imager::TimeoutDefaults::kCriticalMemoryMB;
 
 QByteArray DownloadThread::_proxy;
 
+QString DownloadThread::helperFailureText(int code, const QString &detail)
+{
+    namespace proto = rpi_imager::privileged::proto;
+    switch (code) {
+    case proto::ERROR_HELPER_INSTALL_REJECTED:
+        return tr("Raspberry Pi Imager was not given permission to write to "
+                  "the storage device. Nothing has been written.");
+    case proto::ERROR_DEVICE_DISCONNECTED:
+        return tr("The part of Raspberry Pi Imager that writes to storage "
+                  "devices stopped unexpectedly. Nothing has been written.");
+    case proto::ERROR_HELPER_UNSAFE_LOCATION:
+        return tr("Raspberry Pi Imager is in a folder that other people on this "
+                  "computer can change, so it will not ask for permission to write "
+                  "to storage devices. Nothing has been written.\n\n"
+                  "Move Raspberry Pi Imager to a folder only you can change, such as "
+                  "your home folder, and try again.\n\n"
+                  "Detail: %1").arg(detail);
+#ifndef Q_OS_DARWIN
+    // macOS has a dialog for this, opened by the caller.
+    case proto::ERROR_HELPER_NOT_INSTALLED:
+        return tr("Raspberry Pi Imager could not start the part of itself that "
+                  "writes to storage devices. Nothing has been written.\n\n"
+                  "Detail: %1").arg(detail);
+#endif
+    default:
+        return {};
+    }
+}
+
+QString DownloadThread::bottleneckStatusText(BottleneckState state)
+{
+    // Translated in the ImageWriter context, deliberately. These four strings
+    // have lived there since they were written and the translations already
+    // in src/i18n/*.ts are keyed on it, so naming any other context here
+    // would drop every one of them back to English.
+    switch (state)
+    {
+    case BottleneckState::None:
+        return {};
+    case BottleneckState::Network:
+        return QCoreApplication::translate("ImageWriter", "Limited by download speed");
+    case BottleneckState::Decompression:
+        return QCoreApplication::translate("ImageWriter", "Limited by decompression speed");
+    case BottleneckState::Storage:
+        return QCoreApplication::translate("ImageWriter", "Limited by storage device speed");
+    case BottleneckState::Verifying:
+        return QCoreApplication::translate("ImageWriter", "Verifying written data");
+    }
+    return {};
+}
+
 DownloadThread::DownloadThread(const QByteArray &url, const QByteArray &localfilename, const QByteArray &expectedHash, QObject *parent) :
     QThread(parent), _startOffset(0), _lastDlTotal(0), _lastDlNow(0), _extractTotal(0), _verifyTotal(0), _lastVerifyNow(0), _bytesWritten(0), _lastFailureOffset(0), _sectorsStart(-1), _url(url), _filename(localfilename), _expectedHash(expectedHash),
     _firstBlock(nullptr), _cancelled(false), _successful(false), _verifyEnabled(false), _cacheEnabled(false), _lastModified(0), _serverTime(0),  _lastFailureTime(0),
@@ -76,8 +130,12 @@ DownloadThread::DownloadThread(const QByteArray &url, const QByteArray &localfil
     QSettings settings;
     _ejectEnabled = settings.value("eject", true).toBool();
 
-    // Initialize unified file operations
-    _file = rpi_imager::FileOperations::Create();
+    // Initialize unified file operations. The helpers open only devices, so
+    // a regular-file destination (the CLI allows one) stays in process.
+    const bool toDevice = _filename.startsWith("/dev/")
+        || _filename.toLower().startsWith("\\\\.\\physicaldrive");
+    _file = toDevice ? rpi_imager::FileOperations::Create()
+                     : rpi_imager::FileOperations::CreateInProcess();
 #ifdef Q_OS_WIN
     _volumeFile = rpi_imager::FileOperations::Create();
 #endif
@@ -100,6 +158,7 @@ DownloadThread::DownloadThread(const QByteArray &url, const QByteArray &localfil
     _debugAsyncQueueDepth = 16; // Default queue depth
     _debugIPv4Only = false;     // Use both IPv4 and IPv6 by default
     _debugSkipEndOfDevice = false; // For counterfeit cards with fake capacity
+    _debugIgnoreDeviceLimits = false; // Ignore device-reported I/O limits
     
     // Initialize bottleneck detection
     _currentBottleneck = BottleneckState::None;
@@ -111,11 +170,15 @@ DownloadThread::~DownloadThread()
     _cancelled = true;
     wait();
     
-    // Wait for any pending hash computation to complete before destroying
-    if (_hasPendingHash) {
-        _pendingHashFuture.waitForFinished();
-        _hasPendingHash = false;
-    }
+    // Wait for any pending hash computation unconditionally, rather than
+    // asking a flag. The future is assigned before _hasPendingHash is set,
+    // so a destructor landing between the two skipped the wait and left a
+    // pooled task running against a destroyed object -- which is what
+    // ThreadSanitizer reports as a race on this object's QWaitCondition,
+    // torn down while a QThreadPool thread still holds it. Waiting on a
+    // future that never ran returns at once, so there is nothing to gate.
+    _pendingHashFuture.waitForFinished();
+    _hasPendingHash = false;
     
     // Close unified file operations
     if (_file && _file->IsOpen()) {
@@ -138,6 +201,8 @@ DownloadThread::~DownloadThread()
 
     if (_firstBlock)
         qFreeAligned(_firstBlock);
+    if (_stage)
+        qFreeAligned(_stage);
     
     // Note: curl_global_cleanup() is not called here - it happens at process exit.
     // This is safe and avoids issues with multiple DownloadThread instances.
@@ -196,23 +261,80 @@ bool DownloadThread::_openAndPrepareDevice()
 {
     QElapsedTimer unmountTimer;
     QElapsedTimer openTimer;
-    
+
+    // Where the helper starts on demand, the first helper call below starts
+    // it, and that is when the system asks for permission. Said here, the
+    // prompt arrives over a screen that explains it rather than one that
+    // reads "Cleaning disk...".
+    auto announcePermissionPrompt = [this] {
+        if (!rpi_imager::getProcessPrivilegedWriter().helperActive()) {
+            emit preparationStatusUpdate(
+                tr("Waiting for your permission to write to the storage device..."));
+        }
+    };
+
+    // Whichever step starts the helper also waits for the launch, elevation
+    // prompt included. That is reported on its own, so each step reports
+    // only its own work; a launch from before this write is not ours.
+    auto& writer = rpi_imager::getProcessPrivilegedWriter();
+    writer.takeHelperStart();
+    qint64 helperLaunchMs = 0;
+    auto takeHelperStart = [&]() -> qint64 {
+        const auto start = writer.takeHelperStart();
+        if (start.totalMs == 0)
+            return 0;
+        const auto ms = static_cast<qint64>(start.totalMs);
+        helperLaunchMs += ms;
+        const QString metadata = start.promptKnown
+            ? QStringLiteral("prompt_ms: %1; helper_start_ms: %2")
+                  .arg(start.promptMs).arg(start.totalMs - start.promptMs)
+            : QStringLiteral("prompt_ms: unknown");
+        emit eventHelperLaunch(static_cast<quint32>(ms), writer.helperActive(), metadata);
+        return ms;
+    };
+
     if (_filename.startsWith("/dev/"))
     {
         emit preparationStatusUpdate(tr("Unmounting drive..."));
         unmountTimer.start();
         // Use block device path for unmount (e.g., /dev/disk on macOS, not /dev/rdisk)
-        // DADiskUnmount with kDADiskUnmountOptionWhole automatically unmounts 
+        // DADiskUnmount with kDADiskUnmountOptionWhole automatically unmounts
         // all child volumes (APFS containers, partitions, etc.)
         QString unmountPath = PlatformQuirks::getEjectDevicePath(_filename);
-        qDebug() << "Unmounting:" << unmountPath;
-        MOUNTUTILS_RESULT unmountResult = unmount_disk(unmountPath.toUtf8().constData());
-        bool unmountSuccess = (unmountResult == MOUNTUTILS_SUCCESS);
-        emit eventDriveUnmount(static_cast<quint32>(unmountTimer.elapsed()), unmountSuccess);
-        
+        qDebug() << "Unmounting via PAL:" << unmountPath;
+
+        // Route through IPrivilegedWriter rather than calling
+        // PlatformQuirks::unmountDisk directly, so the active backend (the
+        // macOS helper, or the LocalShimBackend elsewhere) handles it
+        // without touching this call site.
+        announcePermissionPrompt();
+        auto unmountResult = writer.unmount(unmountPath.toStdString());
+        bool unmountSuccess = unmountResult.ok;
+        const qint64 unmountStartMs = takeHelperStart();
+        emit eventDriveUnmount(static_cast<quint32>(unmountTimer.elapsed() - unmountStartMs),
+                               unmountSuccess);
+
         if (!unmountSuccess) {
-            qDebug() << "Unmount failed with result:" << unmountResult;
+            qDebug() << "Unmount failed:"
+                     << QString::fromStdString(unmountResult.error.detail())
+                     << "(code" << unmountResult.error.code() << ")";
+            // The first privileged call is this one, so a refused prompt or
+            // a helper that never started surfaces here, not as a busy disk.
+            const QString helperText = helperFailureText(
+                unmountResult.error.code(),
+                QString::fromStdString(unmountResult.error.detail()));
+            if (!helperText.isEmpty()) {
+                emit error(helperText);
+                return false;
+            }
 #ifdef Q_OS_DARWIN
+            if (unmountResult.error.code()
+                    == rpi_imager::privileged::proto::ERROR_HELPER_NOT_INSTALLED) {
+                emit privilegedHelperRequired();
+                emit error(tr("Raspberry Pi Imager cannot write to storage devices "
+                              "because the privileged helper is not available."));
+                return false;
+            }
             emit error(tr("Failed to unmount disk '%1'. Please close any applications using the disk and try again.").arg(unmountPath));
 #else
             emit error(tr("Failed to unmount disk '%1'.").arg(unmountPath));
@@ -222,6 +344,7 @@ bool DownloadThread::_openAndPrepareDevice()
     }
     emit preparationStatusUpdate(tr("Opening drive..."));
     openTimer.start();
+    const qint64 launchBeforeOpenMs = helperLaunchMs;
     QElapsedTimer authTimer;  // For timing authorization separately
     authTimer.start();
 
@@ -230,6 +353,12 @@ bool DownloadThread::_openAndPrepareDevice()
 
 #ifdef Q_OS_WIN
     qDebug() << "device" << _filename;
+
+    // Volumes on the target disk are locked+dismounted and held open for the
+    // duration of prepare (unmount -> clean -> open). Holding the lock keeps
+    // Windows from re-mounting them mid-operation without deleting their
+    // drive-letter bindings, so the letters return after the write. See #1665.
+    DiskpartUtil::LockedVolumes lockedVolumes;
 
     std::regex windriveregex("\\\\\\\\.\\\\PHYSICALDRIVE([0-9]+)", std::regex_constants::icase);
     std::cmatch m;
@@ -252,28 +381,52 @@ bool DownloadThread::_openAndPrepareDevice()
                 }
             };
 
-            // Unmount volumes first (with performance instrumentation)
-            emit preparationStatusUpdate(tr("Unmounting volumes..."));
-            auto unmountResult = DiskpartUtil::unmountVolumes(_filename, timingCallback);
-            if (!unmountResult.success)
-            {
-                qDebug() << "Warning: Volume unmount had issues:" << unmountResult.errorMessage;
-                // Continue anyway - cleanDiskFast may still succeed
-            }
-
-            // Clean disk using fast direct IOCTL method (replaces diskpart)
+            // The helper is elevated and this process may not be (asInvoker),
+            // so the helper cleans when it can; NOT_IMPLEMENTED means no helper.
             emit preparationStatusUpdate(tr("Cleaning disk..."));
-            auto cleanResult = DiskpartUtil::cleanDiskFast(_filename, timingCallback);
-            if (!cleanResult.success)
+            announcePermissionPrompt();
+            QElapsedTimer helperCleanTimer;
+            helperCleanTimer.start();
+            const auto helperClean = writer.cleanDisk(_filename.toStdString());
+            const qint64 cleanStartMs = takeHelperStart();
+            const bool cleanInProcess = !helperClean.ok
+                && helperClean.error.code() == rpi_imager::privileged::proto::ERROR_NOT_IMPLEMENTED;
+            if (!cleanInProcess) {
+                emit eventDriveDiskClean(static_cast<quint32>(helperCleanTimer.elapsed() - cleanStartMs),
+                                         helperClean.ok);
+                if (!helperClean.ok) {
+                    qDebug() << "Helper disk clean failed:"
+                             << QString::fromStdString(helperClean.error.detail());
+                    emit error(tr("Failed to clean disk '%1'. Please close any applications using the disk and try again.")
+                                   .arg(QString::fromLatin1(_filename)));
+                    return false;
+                }
+            }
+            else
             {
-                // Fall back to legacy diskpart method if direct IOCTLs fail
-                qDebug() << "Fast disk clean failed, falling back to diskpart:" << cleanResult.errorMessage;
-                emit preparationStatusUpdate(tr("Cleaning disk (legacy method)..."));
-                cleanResult = DiskpartUtil::cleanDisk(_filename, std::chrono::seconds(60), 3, DiskpartUtil::VolumeHandling::SkipUnmounting);
+                // Unmount volumes first (with performance instrumentation)
+                emit preparationStatusUpdate(tr("Unmounting volumes..."));
+                auto unmountResult = DiskpartUtil::unmountVolumes(_filename, lockedVolumes, timingCallback);
+                if (!unmountResult.success)
+                {
+                    qDebug() << "Warning: Volume unmount had issues:" << unmountResult.errorMessage;
+                    // Continue anyway - cleanDiskFast may still succeed
+                }
+
+                // Clean disk using fast direct IOCTL method (replaces diskpart)
+                emit preparationStatusUpdate(tr("Cleaning disk..."));
+                auto cleanResult = DiskpartUtil::cleanDiskFast(_filename, timingCallback);
                 if (!cleanResult.success)
                 {
-                    emit error(cleanResult.errorMessage);
-                    return false;
+                    // Fall back to legacy diskpart method if direct IOCTLs fail
+                    qDebug() << "Fast disk clean failed, falling back to diskpart:" << cleanResult.errorMessage;
+                    emit preparationStatusUpdate(tr("Cleaning disk (legacy method)..."));
+                    cleanResult = DiskpartUtil::cleanDisk(_filename, std::chrono::seconds(60), 3, DiskpartUtil::VolumeHandling::SkipUnmounting);
+                    if (!cleanResult.success)
+                    {
+                        emit error(cleanResult.errorMessage);
+                        return false;
+                    }
                 }
             }
         }
@@ -324,21 +477,98 @@ bool DownloadThread::_openAndPrepareDevice()
 #endif
 
     // Device path is already platform-optimized by caller (e.g., rdisk on macOS)
+    authTimer.restart();
     rpi_imager::FileError result = _file->OpenDevice(filename_str);
-    qint64 authOpenMs = authTimer.elapsed();
+
+    // The device may be held briefly by the OS after a dismount or a
+    // partition-table rewrite -- on Windows 11 25H2+ especially. Retry with
+    // geometric backoff, keeping the user informed.
+    //
+    // Whether a retry is worth anything is asked of the file operations layer
+    // rather than decided here: this used to test Windows error codes inline,
+    // behind an #ifdef, and could not tell a drive the OS was still letting go
+    // of from a file the user simply cannot write. The second case was retried
+    // for sixty-four seconds and then reported -- long after the caller had
+    // stopped waiting for an answer.
+    if (result != rpi_imager::FileError::kSuccess)
+    {
+        if (_file->OpenFailureMayBeTransient(filename_str))
+        {
+            constexpr int kMaxRetries = 8;
+            constexpr int kInitialDelayMs = 250;
+            int delayMs = kInitialDelayMs;
+
+            for (int attempt = 1; attempt <= kMaxRetries && !_cancelled; attempt++)
+            {
+                int totalWaitSec = 0;
+                int d = kInitialDelayMs;
+                for (int i = 1; i < attempt; i++) { totalWaitSec += d; d *= 2; }
+                totalWaitSec = (totalWaitSec + delayMs) / 1000;
+
+                emit preparationStatusUpdate(tr("Waiting for drive to become available... (%1s)")
+                    .arg(totalWaitSec));
+                qDebug() << "OpenDevice retry" << attempt << "of" << kMaxRetries
+                         << "after error" << _file->GetLastErrorCode()
+                         << "- waiting" << delayMs << "ms";
+
+                // Slept in slices: the last wait here is thirty-two seconds,
+                // and a single msleep of that length ignores a cancel for its
+                // whole duration.
+                constexpr int kCancelPollMs = 50;
+                for (int slept = 0; slept < delayMs && !_cancelled; slept += kCancelPollMs)
+                    QThread::msleep(kCancelPollMs);
+                if (_cancelled)
+                    break;
+                delayMs *= 2;
+
+                result = _file->OpenDevice(filename_str);
+                if (result == rpi_imager::FileError::kSuccess)
+                {
+                    qDebug() << "OpenDevice succeeded on retry" << attempt;
+                    break;
+                }
+                if (!_file->OpenFailureMayBeTransient(filename_str))
+                    break;  // Non-transient error, stop retrying
+            }
+        }
+    }
+
+    qint64 authOpenMs = authTimer.elapsed() - takeHelperStart();
     qDebug() << "Device authorization and open took" << authOpenMs << "ms";
-    
+
     if (result != rpi_imager::FileError::kSuccess)
     {
 #ifdef Q_OS_DARWIN
         // On macOS, this might be due to permission issues
         QString msg = tr("Error opening disk device '%1'").arg(QString(_filename));
-        msg += "<br>"+tr("Please verify if 'Raspberry Pi Imager' is allowed access to 'removable volumes' in privacy settings (under 'files and folders' or alternatively give it 'full disk access').");
-        QStringList args("x-apple.systempreferences:com.apple.preference.security?Privacy_RemovableVolume");
+        // The helper opens the raw device, which 'Removable Volumes' under
+        // Files and Folders does not cover.
+        msg += "<br>"+tr("Please allow 'Raspberry Pi Imager' under Full Disk Access in System Settings, in Privacy & Security, then try again. macOS may ask you to reopen Raspberry Pi Imager.");
+        QStringList args("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
         QProcess::execute("open", args);
         emit error(msg);
 #elif defined(Q_OS_LINUX)
-        emit error(tr("Cannot open storage device '%1'. Please run with elevated privileges (sudo).").arg(QString(_filename)));
+        // Say what actually went wrong, and only advise sudo where sudo is
+        // the answer. Telling somebody who is already root to run with sudo
+        // sends them round the same loop again with nothing to change -- and
+        // "permission denied" is not why an open fails when the path is not
+        // there or the device is in use.
+        {
+            const int openErrno = _file->GetLastErrorCode();
+            const bool permissionProblem =
+                (openErrno == EACCES || openErrno == EPERM);
+            QString msg = tr("Cannot open storage device '%1'.").arg(QString(_filename));
+
+            if (permissionProblem && ::geteuid() != 0) {
+                msg += QLatin1Char(' ');
+                msg += tr("Please run with elevated privileges (sudo).");
+            } else if (openErrno != 0) {
+                msg += QLatin1Char(' ');
+                msg += tr("The system reported: %1.")
+                           .arg(QString::fromLocal8Bit(::strerror(openErrno)));
+            }
+            emit error(msg);
+        }
 #else
         emit error(tr("Cannot open storage device '%1'.").arg(QString(_filename)));
 #endif
@@ -348,7 +578,21 @@ bool DownloadThread::_openAndPrepareDevice()
     
     // Emit authorization timing event (success case)
     emit eventDriveAuthorization(static_cast<quint32>(authOpenMs), true);
-    
+
+#ifdef Q_OS_WIN
+    // The physical drive is now open and held for the write, which suppresses
+    // partition re-scanning. Release the volume locks we held across prepare:
+    // the disk has been cleaned so there is nothing to re-mount now, and once
+    // the physical-drive handle is closed at the end of the write Windows will
+    // re-scan and reassign drive letters (their Mount Manager bindings were
+    // preserved rather than deleted). See #1665.
+    if (!lockedVolumes.empty())
+    {
+        qDebug() << "Releasing" << lockedVolumes.count() << "held volume lock(s) after opening drive";
+        lockedVolumes.release();
+    }
+#endif
+
     // Apply debug option for direct I/O after opening
     // By default, OpenDevice enables direct I/O for block devices
     // This allows toggling it off via the secret debug menu
@@ -360,8 +604,34 @@ bool DownloadThread::_openAndPrepareDevice()
         _file->SetDirectIOEnabled(true);
     }
     
+    // Cap async queue depth based on device-reported I/O limits.
+    // USB card readers often expose very few request slots (e.g. nr_requests=2).
+    // Without this cap, submitting hundreds of concurrent writes can overwhelm the
+    // device queue and stall async completions entirely. See #1592.
+    {
+        const auto& limits = _file->GetDeviceIOLimits();
+        if (_debugAsyncIO && limits.suggested_queue_depth > 0 && !_debugIgnoreDeviceLimits)
+        {
+            const int capped = limits.capAsyncQueueDepth(_debugAsyncQueueDepth);
+            if (capped < _debugAsyncQueueDepth)
+            {
+                qDebug() << "Capping async queue depth from" << _debugAsyncQueueDepth
+                         << "to" << capped
+                         << "(device suggested:" << limits.suggested_queue_depth << ")";
+                _debugAsyncQueueDepth = capped;
+            }
+        }
+        if (limits.max_transfer_bytes > 0)
+            qDebug() << "Device max transfer:" << limits.max_transfer_bytes << "bytes";
+    }
+
     // Configure async I/O if enabled
     if (_debugAsyncIO && _file->IsAsyncIOSupported()) {
+        // Tell the backend the largest write we'll submit so it can size any
+        // pre-mapped I/O buffers to the actual chunk size (macOS helper ring).
+        if (size_t hint = _maxWriteChunkHint(); hint > 0) {
+            _file->SetMaxWriteSizeHint(hint);
+        }
         bool asyncConfigured = _file->SetAsyncQueueDepth(_debugAsyncQueueDepth);
         qDebug() << "Async I/O:" << (asyncConfigured ? "configured" : "failed to configure")
                  << "with queue depth" << _debugAsyncQueueDepth;
@@ -370,8 +640,6 @@ bool DownloadThread::_openAndPrepareDevice()
     }
 
 #ifdef Q_OS_LINUX
-    /* Optional optimizations for Linux */
-
     if (_filename.startsWith("/dev/"))
     {
         QString devname = _filename.mid(5);
@@ -383,172 +651,109 @@ bool DownloadThread::_openAndPrepareDevice()
             qDebug() << "SD card CID:" << cid;
         if (!csd.isEmpty())
             qDebug() << "SD card CSD:" << csd;
-
-        QByteArray discardmax = _fileGetContentsTrimmed("/sys/block/"+devname+"/queue/discard_max_bytes");
-
-        if (_debugSkipEndOfDevice)
-        {
-            qDebug() << "Skipping BLKDISCARD (debug: skip end-of-device operations for counterfeit card support)";
-        }
-        else if (discardmax.isEmpty() || discardmax == "0")
-        {
-            qDebug() << "BLKDISCARD not supported";
-        }
-        else
-        {
-            /* DISCARD/TRIM the SD card */
-            uint64_t devsize, range[2];
-            int fd = _file->GetHandle();
-
-            if (::ioctl(fd, BLKGETSIZE64, &devsize) == -1) {
-                qDebug() << "Error getting device/sector size with BLKGETSIZE64 ioctl():" << strerror(errno);
-            }
-            else
-            {
-                qDebug() << "Try to perform TRIM/DISCARD on device";
-                range[0] = 0;
-                range[1] = devsize;
-                emit preparationStatusUpdate(tr("Discarding existing data on drive..."));
-                _timer.start();
-                
-                // BLKDISCARD can take a long time on large/slow devices, and can hang 
-                // on counterfeit cards. Use timeout to unblock if it hangs.
-                // Note: User-facing warnings are handled by WriteProgressWatchdog
-                int discardResult = -1;
-                auto timeoutResult = runWithTimeout(
-                    [fd, &range]() { return ::ioctl(fd, BLKDISCARD, &range); },
-                    discardResult,
-                    TimeoutConfig(kHardTimeoutSeconds).withCancelFlag(&_cancelled)
-                );
-                
-                switch (timeoutResult) {
-                    case TimeoutResult::Completed:
-                        if (discardResult == -1) {
-                            qDebug() << "BLKDISCARD failed:" << strerror(errno);
-                        } else {
-                            qDebug() << "BLKDISCARD successful in" << _timer.elapsed() / 1000 << "s";
-                        }
-                        break;
-                    case TimeoutResult::TimedOut:
-                        qDebug() << "BLKDISCARD timed out after" << kHardTimeoutSeconds << "s";
-                        // Continue anyway - BLKDISCARD is optional
-                        break;
-                    case TimeoutResult::Cancelled:
-                        qDebug() << "BLKDISCARD cancelled";
-                        return false;
-                }
-            }
-        }
     }
 #endif
 
-#ifndef Q_OS_WIN
-    // Zero out MBR using unified FileOperations
+    // Zero the first and last megabyte, and time the whole operation.
+    //
+    // The write to the end is what catches a counterfeit card. A card
+    // reporting a capacity it does not have never returns from a write to
+    // the end of that capacity, so the write is wrapped in a timeout and a
+    // card that does not answer is named as counterfeit rather than left to
+    // hang. The last megabyte also carries the backup GPT header, which
+    // survives an MBR-only wipe and leaves the card looking like a hybrid
+    // nothing agrees how to read.
+    //
+    // Unified via FileOperations::PrepareDevice. On macOS
+    // (XpcFileOperations) this is a single privileged call that runs both
+    // scrubs + fsync inside the helper; elsewhere it falls back to the
+    // in-process Seek/Write/Flush/Sync sequence in file_operations.cpp.
     QElapsedTimer mbrTimer;
     mbrTimer.start();
-    
+
     std::uint64_t knownsize = 0;
     rpi_imager::FileError sizeResult = _file->GetSize(knownsize);
     if (sizeResult != rpi_imager::FileError::kSuccess) {
         emit error(_fileErrorToString(sizeResult, tr("getting device size")));
         return false;
     }
-    
-    // Use aligned buffer for O_DIRECT compatibility on Linux
-    // O_DIRECT requires buffers to be aligned to the filesystem's logical block size
-    constexpr size_t emptyMBSize = 1024 * 1024;
-    rpi_imager::AlignedBuffer emptyMB(emptyMBSize);
-    if (!emptyMB) {
-        emit error(tr("Failed to allocate buffer for MBR zeroing.\n\n"
-                     "The system may be low on memory."));
-        return false;
-    }
-    
-    emit preparationStatusUpdate(tr("Zero'ing out first and last MB of drive..."));
-    qDebug() << "Zeroing out first and last MB of drive";
-    _timer.start();
 
-    rpi_imager::FileError mbrWriteResult = _file->WriteSequential(emptyMB.data(), emptyMBSize);
-    rpi_imager::FileError mbrFlushResult = (mbrWriteResult == rpi_imager::FileError::kSuccess) ? _file->Flush() : mbrWriteResult;
-    if (mbrWriteResult != rpi_imager::FileError::kSuccess || mbrFlushResult != rpi_imager::FileError::kSuccess)
-    {
-        rpi_imager::FileError errorToReport = (mbrWriteResult != rpi_imager::FileError::kSuccess) ? mbrWriteResult : mbrFlushResult;
-        emit error(_fileErrorToString(errorToReport, tr("preparing storage device")));
-        return false;
-    }
-    qint64 firstMBMs = _timer.elapsed();
-    qDebug() << "  First MB + flush took" << firstMBMs << "ms";
-
-    // Zero out last part of card (may have GPT backup table)
-    // This operation can hang indefinitely on counterfeit SD cards that report
-    // a fake capacity larger than their actual storage, so we use a timeout.
-    // Can be skipped via debug option for users with counterfeit cards.
-    if (_debugSkipEndOfDevice)
-    {
+    const bool zeroLastMb = !_debugSkipEndOfDevice;
+    if (_debugSkipEndOfDevice) {
         qDebug() << "Skipping last MB zeroing (debug: skip end-of-device operations for counterfeit card support)";
     }
-    else if (knownsize > emptyMBSize)
-    {
-        _timer.restart();
-        emit preparationStatusUpdate(tr("Zero'ing out end of drive..."));
-        
-        // Capture needed values for the lambda
-        auto file = _file.get();
-        const uint8_t* bufferData = emptyMB.data();
-        uint64_t seekPosition = knownsize - emptyMBSize;
-        
-        // Write to end of device can hang on counterfeit cards with fake capacity
-        // Use timeout to detect counterfeit cards with fake capacity
-        int lastMBResultInt = 0;
-        auto timeoutResult = runWithTimeout(
-            [file, seekPosition, bufferData, emptyMBSize]() {
-                if (file->Seek(seekPosition) != rpi_imager::FileError::kSuccess)
-                    return static_cast<int>(rpi_imager::FileError::kSeekError);
-                if (file->WriteSequential(bufferData, emptyMBSize) != rpi_imager::FileError::kSuccess)
-                    return static_cast<int>(rpi_imager::FileError::kWriteError);
-                if (file->Flush() != rpi_imager::FileError::kSuccess)
-                    return static_cast<int>(rpi_imager::FileError::kFlushError);
-                if (file->ForceSync() != rpi_imager::FileError::kSuccess)
-                    return static_cast<int>(rpi_imager::FileError::kSyncError);
-                return static_cast<int>(rpi_imager::FileError::kSuccess);
-            },
-            lastMBResultInt,
-            TimeoutConfig(kHardTimeoutSeconds).withCancelFlag(&_cancelled)
-        );
-        
-        if (timeoutResult == TimeoutResult::Cancelled) {
-            qDebug() << "Last MB write cancelled";
-            return false;
-        }
-        
-        if (timeoutResult == TimeoutResult::TimedOut) {
-            emit error(tr("Timeout writing to end of storage device.\n\n"
-                          "This may indicate a counterfeit SD card with fake capacity.\n\n"
-                          "Please try a different storage device."));
-            return false;
-        }
-        
-        auto lastMBResult = static_cast<rpi_imager::FileError>(lastMBResultInt);
-        if (lastMBResult != rpi_imager::FileError::kSuccess) {
-            emit error(tr("Write error while trying to zero out last part of card.\n\n"
-                          "This could indicate the card is advertising wrong capacity "
-                          "(possible counterfeit).\n\n"
-                          "Please try a different storage device."));
-            return false;
-        }
-        qDebug() << "  Last MB + flush + sync took" << _timer.elapsed() << "ms";
+
+    emit preparationStatusUpdate(tr("Zero'ing out first and last MB of drive..."));
+    qDebug() << "Zeroing out first and last MB of drive";
+
+    // runWithTimeout() detaches its worker on the cancel and timeout paths,
+    // so the lambda must share ownership rather than hold _file.get().
+    auto file = _file;
+    int prepResultInt = 0;
+    auto timeoutResult = runWithTimeout(
+        [file, knownsize, zeroLastMb]() {
+            return static_cast<int>(file->PrepareDevice(knownsize, zeroLastMb));
+        },
+        prepResultInt,
+        TimeoutConfig(kHardTimeoutSeconds).withCancelFlag(&_cancelled)
+    );
+
+    if (timeoutResult == TimeoutResult::Cancelled) {
+        qDebug() << "MBR zero cancelled";
+        return false;
     }
-    _file->Seek(0);
-    qint64 mbrTotalMs = mbrTimer.elapsed();
+    if (timeoutResult == TimeoutResult::TimedOut) {
+        emit error(tr("Timeout writing to end of storage device.\n\n"
+                      "This may indicate a counterfeit SD card with fake capacity.\n\n"
+                      "Please try a different storage device."));
+        return false;
+    }
+
+    auto prepResult = static_cast<rpi_imager::FileError>(prepResultInt);
+    if (prepResult != rpi_imager::FileError::kSuccess) {
+        // Permission failures meet the first megabyte, and take the hints
+        // #1773 restored; the rest fail at the end, as a card lying about
+        // its capacity does.
+        QString classified;
+        if (prepResult == rpi_imager::FileError::kWriteError) {
+            switch (_file->ClassifyLastWriteError()) {
+                case rpi_imager::WriteErrorClass::kAccessDeniedControlledFolderAccess:
+                case rpi_imager::WriteErrorClass::kAccessDenied:
+                case rpi_imager::WriteErrorClass::kWriteProtected:
+                    classified = _classifiedWriteError();
+                    break;
+                default:
+                    break;
+            }
+        }
+        emit error(!classified.isEmpty() ? classified
+                   : tr("Write error while trying to zero out last part of card.\n\n"
+                        "This could indicate the card is advertising wrong capacity "
+                        "(possible counterfeit).\n\n"
+                        "Please try a different storage device."));
+        return false;
+    }
+
+    // PrepareDevice's default implementation ignores its final Seek(0); a
+    // failure there would begin the image at the end of the device.
+    const rpi_imager::FileError rewind = _file->Seek(0);
+    if (rewind != rpi_imager::FileError::kSuccess)
+    {
+        emit error(_fileErrorToString(rewind, tr("returning to the start of the device")));
+        return false;
+    }
+
+    qint64 mbrTotalMs = mbrTimer.elapsed() - takeHelperStart();
     qDebug() << "Done zero'ing out start and end of drive. Total MBR prep:" << mbrTotalMs << "ms";
     
-    // Emit MBR zeroing performance event with detailed breakdown
-    QString mbrMetadata = QString("first_mb_ms: %1; last_mb_ms: %2; device_size_mb: %3")
-        .arg(firstMBMs)
-        .arg(_timer.elapsed())  // Last MB timing (from last _timer.restart)
+    // Emit MBR zeroing performance event. PrepareDevice does first +
+    // last MB + fsync as a single op (the helper measures sub-phases on
+    // its side); from here we only have the total.
+    QString mbrMetadata = QString("total_ms: %1; zero_last_mb: %2; device_size_mb: %3")
+        .arg(mbrTotalMs)
+        .arg(zeroLastMb ? "yes" : "no")
         .arg(knownsize / (1024 * 1024));
     emit eventDriveMbrZeroing(static_cast<quint32>(mbrTotalMs), true, mbrMetadata);
-#endif
 
 #ifdef Q_OS_LINUX
     _sectorsStart = _sectorsWritten();
@@ -558,7 +763,8 @@ bool DownloadThread::_openAndPrepareDevice()
     QString ioModeMetadata = QString("direct_io: %1; platform: %2")
         .arg(_file->IsDirectIOEnabled() ? "yes" : "no")
         .arg(SystemMemoryManager::instance().getPlatformName());
-    emit eventDriveOpen(static_cast<quint32>(openTimer.elapsed()), true, ioModeMetadata);
+    emit eventDriveOpen(static_cast<quint32>(openTimer.elapsed() - (helperLaunchMs - launchBeforeOpenMs)),
+                        true, ioModeMetadata);
     
     // Emit detailed direct I/O attempt info for performance analysis
     auto directIOInfo = _file->GetDirectIOInfo();
@@ -589,6 +795,11 @@ void DownloadThread::run()
         return;
     }
 
+    // Give subclasses a chance to adjust buffers now that debug flags and device
+    // limits are known.  Called after _openAndPrepareDevice() but before any
+    // ring-buffer access (which starts when curl_easy_perform delivers data).
+    _onDevicePrepared();
+
     // URL logged only on error
     if (_url.startsWith("file://") && _url.at(7) != '/')
     {
@@ -608,6 +819,8 @@ void DownloadThread::run()
     curl_easy_setopt(_c, CURLOPT_URL, _url.constData());
     curl_easy_setopt(_c, CURLOPT_FOLLOWLOCATION, 1);
     curl_easy_setopt(_c, CURLOPT_MAXREDIRS, 10);
+    // Said out loud rather than left to libcurl.
+    curl_easy_setopt(_c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(_c, CURLOPT_ERRORBUFFER, errorBuf);
     curl_easy_setopt(_c, CURLOPT_FAILONERROR, 1);
     curl_easy_setopt(_c, CURLOPT_HEADERFUNCTION, &DownloadThread::_curl_header_callback);
@@ -637,6 +850,8 @@ void DownloadThread::run()
     // Track HTTP/2 failures for graceful fallback
     int http2FailureCount = 0;
     const int MAX_HTTP2_FAILURES = 3;
+    // One-shot flag: retry once with HTTP/1.1 on SSL connect failure (e.g. Schannel+HTTP/2 on Windows)
+    bool http2SslFallback = false;
     
     if (_inputBufferSize)
         curl_easy_setopt(_c, CURLOPT_BUFFERSIZE, _inputBufferSize);
@@ -700,7 +915,8 @@ void DownloadThread::run()
     while (ret == CURLE_PARTIAL_FILE || ret == CURLE_OPERATION_TIMEDOUT
            || (ret == CURLE_HTTP2_STREAM && _lastDlNow != _lastFailureOffset)
            || (ret == CURLE_HTTP2 && _lastDlNow != _lastFailureOffset)
-           || (ret == CURLE_RECV_ERROR && _lastDlNow != _lastFailureOffset) )
+           || (ret == CURLE_RECV_ERROR && _lastDlNow != _lastFailureOffset)
+           || (ret == CURLE_SSL_CONNECT_ERROR && !http2SslFallback) )
     {
         time_t t = time(NULL);
         qDebug() << "HTTP connection lost. Error:" << curl_easy_strerror(ret) << "Time:" << t;
@@ -709,11 +925,19 @@ void DownloadThread::run()
         if (ret == CURLE_HTTP2_STREAM || ret == CURLE_HTTP2) {
             http2FailureCount++;
             qDebug() << "HTTP/2 failure count:" << http2FailureCount << "/" << MAX_HTTP2_FAILURES;
-            
+
             if (http2FailureCount >= MAX_HTTP2_FAILURES) {
                 qDebug() << "Too many HTTP/2 failures, falling back to HTTP/1.1";
                 curl_easy_setopt(_c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
             }
+        }
+
+        // On SSL connect error (e.g. Schannel + HTTP/2 ALPN incompatibility on Windows),
+        // fall back to HTTP/1.1 and retry once. If it fails again, the loop exits.
+        if (ret == CURLE_SSL_CONNECT_ERROR) {
+            qDebug() << "SSL connect error, retrying with HTTP/1.1";
+            curl_easy_setopt(_c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+            http2SslFallback = true;
         }
 
         /* If last failure happened less than 5 seconds ago, something else may
@@ -742,8 +966,14 @@ void DownloadThread::run()
         ret = curl_easy_perform(_c);
     }
 
-    curl_easy_cleanup(_c);
-
+    // Deliberately not cleaned up here.
+    //
+    // Both arms of the switch below read from the handle -- the success arm
+    // collects the connection timing metrics, and the error arm asks for
+    // CURLINFO_PRIMARY_IP to name the server in the message. Destroying it
+    // first made every one of those a use-after-free on the happy path of
+    // every download; AddressSanitizer reports it at curl_easy_getinfo,
+    // easy.c:861. Cleanup happens once the switch is done with it.
     switch (ret)
     {
         case CURLE_OK:
@@ -819,6 +1049,9 @@ void DownloadThread::run()
 
             _onDownloadError(tr("Error downloading: %1").arg(errorMsg));
     }
+
+    curl_easy_cleanup(_c);
+    _c = nullptr;
 }
 
 size_t DownloadThread::_writeData(const char *buf, size_t len)
@@ -832,7 +1065,27 @@ size_t DownloadThread::_writeData(const char *buf, size_t len)
 
     if (!_filename.isEmpty())
     {
-        return _writeFile(buf, len);
+        size_t taken = 0;
+        while (taken < len)
+        {
+            if (!_stage)
+            {
+                _stage = static_cast<char *>(qMallocAligned(kStageSize, 4096));
+                if (!_stage)
+                    return 0;
+            }
+            const size_t n = std::min(len - taken, kStageSize - _stageFill);
+            ::memcpy(_stage + _stageFill, buf + taken, n);
+            _stageFill += n;
+            taken += n;
+            if (_stageFill == kStageSize)
+            {
+                _stageFill = 0;
+                if (_writeFileZeroSkip(_stage, kStageSize) != kStageSize)
+                    return 0;
+            }
+        }
+        return len;
     }
     else
     {
@@ -914,16 +1167,144 @@ void DownloadThread::_hashData(const char *buf, size_t len)
     _writehash.addData(buf, len);
 }
 
-size_t DownloadThread::_writeFile(const char *buf, size_t len, WriteCompleteCallback onComplete)
+size_t DownloadThread::_deviceBlockSize() const
+{
+    return _file ? _file->GetDeviceIOLimits().blockSizeOr512() : 512;
+}
+
+bool DownloadThread::_flushStage()
+{
+    if (!_stage || _stageFill == 0)
+        return true;
+    const size_t block = _deviceBlockSize();
+    const size_t padding = (block - _stageFill % block) % block;
+    if (padding > kStageSize - _stageFill)
+        return false;
+    ::memset(_stage + _stageFill, 0, padding);
+    const size_t total = _stageFill + padding;
+    _stageFill = 0;
+    return _writeFile(_stage, total, nullptr, padding) == total;
+}
+
+/*
+ * Zero-skip wrapper: scans the buffer for 4KB-aligned zero-filled blocks
+ * and seeks past them instead of writing.  Non-zero regions are passed
+ * through to _writeFile().  This avoids transferring and writing GBs of
+ * zeros for typical OS images where most of the disk is empty.
+ *
+ * Only enabled when there is no expected hash for post-write verification.
+ * When verification is active, skipped (non-written) zero regions would
+ * still contain stale data from the previous image, causing a hash mismatch.
+ */
+size_t DownloadThread::_writeFileZeroSkip(const char *buf, size_t len)
+{
+    constexpr size_t BLK = fastboot::SPARSE_BLK_SZ;  // 4096
+
+    // First block hasn't been captured yet — pass through unconditionally
+    if (!_firstBlock)
+        return _writeFile(buf, len);
+
+    // When hash verification is enabled, we must write every byte so the
+    // read-back matches.  Fall through to the normal write path.
+    if (!_expectedHash.isEmpty())
+        return _writeFile(buf, len);
+
+    const auto* p = reinterpret_cast<const uint8_t*>(buf);
+    size_t off = 0;
+    size_t totalProcessed = 0;
+
+    while (off < len) {
+        // Handle any unaligned prefix (< 4096 bytes) — write it directly
+        size_t aligned = off;
+        if (aligned % BLK != 0)
+            aligned = std::min(((off / BLK) + 1) * BLK, len);
+
+        // Scan for zero blocks starting from the aligned position
+        size_t nonZeroStart = off;
+        size_t pos = aligned;
+
+        // Skip the unaligned prefix — we'll write it as part of the non-zero region
+        while (pos + BLK <= len) {
+            if (fastboot::isBlockZero(p + pos)) {
+                // Found a zero block. Write everything before it.
+                if (pos > nonZeroStart) {
+                    size_t writeLen = pos - nonZeroStart;
+                    size_t written = _writeFile(buf + nonZeroStart, writeLen);
+                    if (written != writeLen)
+                        return 0;
+                    totalProcessed += written;
+                }
+
+                // Count consecutive zero blocks
+                size_t zeroStart = pos;
+                while (pos + BLK <= len && fastboot::isBlockZero(p + pos))
+                    pos += BLK;
+
+                // Seek past the zero region
+                size_t zeroLen = pos - zeroStart;
+                if (_file->Seek(_file->Tell() + zeroLen) != rpi_imager::FileError::kSuccess)
+                    return 0;
+                totalProcessed += zeroLen;
+                _bytesWritten += zeroLen;
+                nonZeroStart = pos;
+            } else {
+                pos += BLK;
+            }
+        }
+
+        // Write any remaining data (non-zero tail + possible sub-block tail)
+        size_t remaining = len - nonZeroStart;
+        if (remaining > 0) {
+            size_t written = _writeFile(buf + nonZeroStart, remaining);
+            if (written != remaining)
+                return 0;
+            totalProcessed += written;
+        }
+        break;
+    }
+
+    return totalProcessed;
+}
+
+QString DownloadThread::_writeFailureReason() const
+{
+    const int err = _file ? _file->GetLastErrorCode() : 0;
+
+    if (err == ENOSPC) {
+        // Writing past the end of the device. Either the image is bigger
+        // than the card, or the card is not the size it says it is -- the
+        // second is worth naming, because a card that reports more capacity
+        // than it has is a common thing to be sold and an unlikely thing to
+        // suspect.
+        return tr("The storage device ran out of space before the image was "
+                  "fully written.\n\n"
+                  "There is less room on it than the image needs. A card that "
+                  "reports more capacity than it really has will fail this "
+                  "way; try a different one.");
+    }
+
+    if (err != 0) {
+        return tr("Error writing to device.\n\nThe system reported: %1.")
+                   .arg(QString::fromLocal8Bit(::strerror(err)));
+    }
+
+    return tr("Error writing to device.");
+}
+
+size_t DownloadThread::_writeFile(const char *buf, size_t len, WriteCompleteCallback onComplete,
+                                  size_t padding)
 {
     if (_cancelled) {
         if (onComplete) onComplete();
         return len;
     }
 
+    const size_t hashLen = padding < len ? len - padding : 0;
+    _paddingBytes += padding;
+
     if (!_firstBlock)
     {
-        _writehash.addData(buf, len);
+        _writehash.addData(buf, hashLen);
         _firstBlock = (char *) qMallocAligned(len, 4096);
         _firstBlockSize = len;
         ::memcpy(_firstBlock, buf, len);
@@ -948,25 +1329,29 @@ size_t DownloadThread::_writeFile(const char *buf, size_t len, WriteCompleteCall
     quint32 currentMax = _writeTimingStats.maxWriteSizeBytes.load();
     while (lenU32 > currentMax && !_writeTimingStats.maxWriteSizeBytes.compare_exchange_weak(currentMax, lenU32)) {}
 
-    // Pipelined hash computation: wait for PREVIOUS hash before starting current one
-    if (_hasPendingHash) {
-        if (!_pendingHashFuture.isFinished()) {
-            opTimer.start();
-            _pendingHashFuture.waitForFinished();
-            preHashWaitMs = static_cast<quint64>(opTimer.elapsed());
-            _writeTimingStats.totalPreHashWaitMs.fetch_add(preHashWaitMs);
-            
-            if (preHashWaitMs > 10) {
-                qDebug() << "Hash pipeline stall: waited" << preHashWaitMs << "ms for previous hash";
-            }
+    // Pipelined hash computation: wait for the PREVIOUS hash before starting
+    // this one. Unconditionally, because the line below overwrites the future
+    // -- and dropping the only handle on a task still running leaves nothing
+    // able to wait for it. ThreadSanitizer catches the consequence as a
+    // use-after-free: the hash object destroyed while a pooled _hashData is
+    // still writing into it. Asking _hasPendingHash first was the hole, since
+    // the flag is set after the future is assigned.
+    if (!_pendingHashFuture.isFinished()) {
+        opTimer.start();
+        _pendingHashFuture.waitForFinished();
+        preHashWaitMs = static_cast<quint64>(opTimer.elapsed());
+        _writeTimingStats.totalPreHashWaitMs.fetch_add(preHashWaitMs);
+
+        if (preHashWaitMs > 10) {
+            qDebug() << "Hash pipeline stall: waited" << preHashWaitMs << "ms for previous hash";
         }
     }
 
     // Start hash computation for current buffer
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    _pendingHashFuture = QtConcurrent::run(&DownloadThread::_hashData, this, buf, len);
+    _pendingHashFuture = QtConcurrent::run(&DownloadThread::_hashData, this, buf, hashLen);
 #else
-    _pendingHashFuture = QtConcurrent::run(this, &DownloadThread::_hashData, buf, len);
+    _pendingHashFuture = QtConcurrent::run(this, &DownloadThread::_hashData, buf, hashLen);
 #endif
     _hasPendingHash = true;
 
@@ -1072,7 +1457,18 @@ size_t DownloadThread::_writeFile(const char *buf, size_t len, WriteCompleteCall
                 bytes_written = len;
                 // Don't increment _bytesWritten here - callback will do it on completion
             } else {
-                qFreeAligned(asyncBuf);
+                // Deliberately no qFreeAligned() here.
+                //
+                // AsyncWriteSequential() invokes the callback exactly once on
+                // every path it can return by -- bad fd, async unavailable, a
+                // previous async error, cancellation, no submission queue
+                // entry, submit failure -- and the callback above frees the
+                // buffer. Freeing it again here is a double free, and it is
+                // not a rare corner: it fires on every async submission
+                // failure. A card that starts erroring mid-write took the
+                // process down with "double free or corruption" instead of
+                // reporting the write error, losing the one message that
+                // would have told the user what went wrong.
                 qDebug() << "Async write queue failed with error" << static_cast<int>(write_result);
             }
         } else {
@@ -1363,6 +1759,27 @@ void DownloadThread::_onDownloadSuccess()
 void DownloadThread::_onDownloadError(const QString &msg)
 {
     _cancelled = true;
+
+    // Drop the device handle before asking the OS to refresh its view of the
+    // disk — an open handle can hold off re-enumeration on Windows.
+    // _closeFiles() is idempotent, so double-close from later cleanup is fine.
+    _closeFiles();
+
+    // If we got far enough to wipe and open the target's partition table, the
+    // OS may be holding a stale view of the disk (no drive letter, no visible
+    // partitions) — give it a chance to re-enumerate before we report the
+    // failure. No-op on platforms where the kernel does this automatically.
+#ifdef Q_OS_WIN
+    // As cleanDisk: the rescan needs the drive opened for writing.
+    const auto rescanned =
+        rpi_imager::getProcessPrivilegedWriter().rescanDisk(_filename.toStdString());
+    if (!rescanned.ok
+        && rescanned.error.code() == rpi_imager::privileged::proto::ERROR_NOT_IMPLEMENTED)
+        PlatformQuirks::refreshDiskView(_filename);
+#else
+    PlatformQuirks::refreshDiskView(_filename);
+#endif
+
     emit error(msg);
 }
 
@@ -1445,63 +1862,134 @@ void DownloadThread::_onWriteError()
     if (_cancelled)
         return;
 
-#ifdef Q_OS_WIN
-    // TODO: Implement platform-specific error handling in FileOperations
-    // For now, provide generic error message instead of: if (_file.errorCode() == ERROR_ACCESS_DENIED)
-    if (false) // Temporarily disabled
+    const QString classified = _classifiedWriteError();
+    if (!classified.isEmpty())
     {
-        QString msg = tr("Access denied error while writing file to disk.");
-        QSettings registry("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\Controlled Folder Access",
-                           QSettings::Registry64Format);
-        if (registry.value("EnableControlledFolderAccess").toInt() == 1)
-        {
-            msg += "<br>"+tr("Controlled Folder Access seems to be enabled. Please add rpi-imager.exe to the list of allowed apps and try again.");
-        }
-        else
-        {
-            msg += "<br>"+tr("The disk may be write-protected or in use by another application. Please ensure the disk is not mounted and try again.");
-        }
-        _onDownloadError(msg);
+        _onDownloadError(classified);
+        return;
     }
-    else if (_file->GetLastErrorCode() == ERROR_DISK_FULL)
+
+    _onDownloadError(tr("Error writing to storage device. Please check if the device is writable, has sufficient space, and is not write-protected."));
+}
+
+// Write failures before the image stream starts went through
+// _fileErrorToString() alone, so Windows lost the Controlled Folder Access
+// hint once the MBR zeroing there began failing first.
+QString DownloadThread::_writeFailureToString(rpi_imager::FileError error, const QString &operation)
+{
+    if (error == rpi_imager::FileError::kWriteError)
     {
-        _onDownloadError(tr("Disk is full. Please use a larger storage device."));
+        const QString classified = _classifiedWriteError();
+        if (!classified.isEmpty())
+            return classified;
     }
-    else if (_file->GetLastErrorCode() == ERROR_WRITE_PROTECT)
+    return _fileErrorToString(error, operation);
+}
+
+QString DownloadThread::_classifiedWriteError()
+{
+    switch (_file->ClassifyLastWriteError())
     {
-        _onDownloadError(tr("The disk is write-protected. Please check if the disk has a physical write-protect switch or is read-only."));
+        case rpi_imager::WriteErrorClass::kAccessDeniedControlledFolderAccess:
+            return tr("Access denied error while writing file to disk.") + "<br>" +
+                   tr("Controlled Folder Access seems to be enabled. Please add rpi-imager.exe to the list of allowed apps and try again.");
+        case rpi_imager::WriteErrorClass::kAccessDenied:
+            return tr("Access denied error while writing file to disk.") + "<br>" +
+                   tr("The disk may be write-protected or in use by another application. Please ensure the disk is not mounted and try again.");
+        case rpi_imager::WriteErrorClass::kDiskFull:
+            return tr("Disk is full. Please use a larger storage device.");
+        case rpi_imager::WriteErrorClass::kWriteProtected:
+            return tr("The disk is write-protected. Please check if the disk has a physical write-protect switch or is read-only.");
+        case rpi_imager::WriteErrorClass::kMediaError:
+            return tr("Media error detected. The storage device may be damaged or counterfeit. Please try a different device.");
+        case rpi_imager::WriteErrorClass::kInvalidParameter:
+            return tr("Invalid disk parameter. The storage device may not be properly recognized. Please try reconnecting the device.");
+        case rpi_imager::WriteErrorClass::kIoDeviceError:
+            return tr("I/O device error. The storage device may have been disconnected or is malfunctioning.");
+        case rpi_imager::WriteErrorClass::kUnknown:
+            break;
     }
-    else if (_file->GetLastErrorCode() == ERROR_SECTOR_NOT_FOUND || _file->GetLastErrorCode() == ERROR_CRC)
-    {
-        _onDownloadError(tr("Media error detected. The storage device may be damaged or counterfeit. Please try a different device."));
-    }
-    else if (_file->GetLastErrorCode() == ERROR_INVALID_PARAMETER)
-    {
-        _onDownloadError(tr("Invalid disk parameter. The storage device may not be properly recognized. Please try reconnecting the device."));
-    }
-    else if (_file->GetLastErrorCode() == ERROR_IO_DEVICE)
-    {
-        _onDownloadError(tr("I/O device error. The storage device may have been disconnected or is malfunctioning."));
-    }
-    else
-    {
-        _onDownloadError(tr("Error writing to storage device. Please check if the device is writable, has sufficient space, and is not write-protected."));
-    }
-#endif
+    return QString();
 }
 
 void DownloadThread::_closeFiles()
 {
     QElapsedTimer closeTimer;
     closeTimer.start();
-    
-    // Close unified file operations
+
+    // Close unified file operations.
+    //
+    // The result is worth keeping here. Closing a block device is where
+    // deferred write errors surface -- data the kernel took and never managed
+    // to put on the card -- and this discarded it, then reported the close as
+    // a success below regardless of what had happened.
+    bool closedCleanly = true;
+
     if (_file && _file->IsOpen()) {
-        _file->Close();
+        const rpi_imager::FileError err = _file->Close();
+        if (err != rpi_imager::FileError::kSuccess) {
+            closedCleanly = false;
+            qWarning() << "DownloadThread: closing the storage device failed:"
+                       << _fileErrorToString(err, tr("closing the storage device"));
+        }
+
+        // §7a helper-side session telemetry, if the backend captured it
+        // during Close (currently only macOS XpcFileOperations).
+        auto hss = _file->GetLastSessionStats();
+        if (hss.valid) {
+            // Format as a semicolon-separated key:value string so the
+            // existing PerformanceStats exporter, which treats event
+            // metadata as opaque, can include it verbatim.
+            // §7a per-write latency histogram, formatted as
+            // "<=100us=N,<=250us=M,...,>50000us=K" (edges arrive from the
+            // helper, last bucket is open-ended with a UINT64_MAX sentinel).
+            QString latencyBuckets;
+            {
+                const auto& edges = hss.write_latency_bucket_upper_us;
+                const auto& counts = hss.write_latency_bucket_counts;
+                for (size_t i = 0; i < edges.size() && i < counts.size(); ++i) {
+                    if (!latencyBuckets.isEmpty()) latencyBuckets += ",";
+                    QString label = (edges[i] == UINT64_MAX)
+                        ? QString(">%1us").arg(i > 0 ? static_cast<qulonglong>(edges[i-1]) : 0)
+                        : QString("<=%1us").arg(static_cast<qulonglong>(edges[i]));
+                    latencyBuckets += QString("%1=%2").arg(label).arg(static_cast<qulonglong>(counts[i]));
+                }
+            }
+            QString meta = QString(
+                    "writeCount:%1; minLatencyUs:%2; avgLatencyUs:%3; "
+                    "maxLatencyUs:%4; fsyncUs:%5; fsyncCount:%6; "
+                    "prepareDeviceUs:%7; hashDeviceUs:%8; "
+                    "bytesWritten:%9; helperDurationMs:%10; "
+                    "latencyBuckets:%11")
+                .arg(hss.write_count)
+                .arg(hss.min_write_latency_us)
+                .arg(hss.avg_write_latency_us)
+                .arg(hss.max_write_latency_us)
+                .arg(hss.total_fsync_us)
+                .arg(hss.fsync_count)
+                .arg(hss.prepare_device_us)
+                .arg(hss.hash_device_us)
+                .arg(static_cast<qulonglong>(hss.bytes_written))
+                .arg(static_cast<qulonglong>(hss.duration_ms))
+                .arg(latencyBuckets);
+            if (!hss.open_device_detail.empty()) {
+                meta += QString("; openDeviceUs:%1; openDevice:%2")
+                    .arg(static_cast<qulonglong>(hss.open_device_us))
+                    .arg(QString::fromStdString(hss.open_device_detail));
+            }
+            qDebug() << "Helper session summary:" << meta;
+            emit eventHelperSessionSummary(
+                static_cast<quint32>(hss.duration_ms), meta);
+        }
     }
 #ifdef Q_OS_WIN
     if (_volumeFile && _volumeFile->IsOpen()) {
-        _volumeFile->Close();
+        const rpi_imager::FileError err = _volumeFile->Close();
+        if (err != rpi_imager::FileError::kSuccess) {
+            closedCleanly = false;
+            qWarning() << "DownloadThread: closing the volume failed:"
+                       << _fileErrorToString(err, tr("closing the volume"));
+        }
     }
 #endif
     // Cancel async cache writer if still running (regardless of error state)
@@ -1512,13 +2000,22 @@ void DownloadThread::_closeFiles()
     }
     
     quint32 closeDurationMs = static_cast<quint32>(closeTimer.elapsed());
-    if (closeDurationMs > 0) {
-        emit eventDeviceClose(closeDurationMs, true);
+    // Reported whenever it went wrong, not only when it took long enough to
+    // measure: a close that failed in under a millisecond is precisely the one
+    // worth knowing about, and the duration gate hid it.
+    if (closeDurationMs > 0 || !closedCleanly) {
+        emit eventDeviceClose(closeDurationMs, closedCleanly);
     }
 }
 
 void DownloadThread::_writeComplete()
 {
+    if (!_cancelled && !_flushStage())
+    {
+        _onDownloadError(_writeFailureReason());
+        return;
+    }
+
     // Wait for all async writes to complete before proceeding
     // This is critical for data integrity before verification
     if (_file && _file->IsAsyncIOSupported() && _file->GetAsyncQueueDepth() > 1) {
@@ -1531,9 +2028,18 @@ void DownloadThread::_writeComplete()
         quint32 asyncWaitMs = static_cast<quint32>(asyncWaitTimer.elapsed());
         qDebug() << "Async I/O drain:" << pendingBefore << "pending writes completed in" << asyncWaitMs << "ms";
         
+        // Zero-copy write observability: did the helper write directly from
+        // producer memory, and how many submits took each path?
+        bool zcEngaged = false;
+        std::uint64_t zcSubmits = 0, copySubmits = 0;
+        _file->GetZeroCopyWriteStats(zcEngaged, zcSubmits, copySubmits);
+        qDebug() << "Zero-copy writes:" << (zcEngaged ? "engaged" : "not engaged")
+                 << "(zero-copy submits" << zcSubmits << ", copy submits" << copySubmits << ")";
+
         // Emit async I/O stats for performance logging
         emit eventAsyncIOConfig(_debugAsyncIO, _file->IsAsyncIOSupported(), 
-                               _file->GetAsyncQueueDepth(), static_cast<quint32>(pendingBefore));
+                               _file->GetAsyncQueueDepth(), static_cast<quint32>(pendingBefore),
+                               zcEngaged, zcSubmits, copySubmits);
         
         // Get and emit detailed async I/O timing stats
         uint32_t wallClockMs, writeCount, minLatencyUs, maxLatencyUs, avgLatencyUs;
@@ -1661,6 +2167,12 @@ void DownloadThread::_writeComplete()
         }
     }
 
+    // Stop the watchdog before the final sync. No progress indicators can
+    // advance during fdatasync/fsync, but the device is still working — slow
+    // cards can take minutes to flush their internal cache after sustained writes.
+    // Uses BlockingQueuedConnection so the watchdog is stopped before we block.
+    emit finalSyncStarting();
+
     rpi_imager::FileError flushResult = _file->Flush();
     if (flushResult != rpi_imager::FileError::kSuccess)
     {
@@ -1704,7 +2216,38 @@ void DownloadThread::_writeComplete()
     if (_firstBlock)
     {
         qDebug() << "Writing first block (which we skipped at first)";
-        _file->Seek(0);
+
+        // Force all preceding image data (including the filesystem) to physical
+        // media BEFORE writing the partition table. On write-caching USB card
+        // readers the MBR could otherwise reach the media ahead of the filesystem,
+        // making Windows briefly see a partition with an incomplete filesystem and
+        // pop "You need to format the disk in drive X:". Flushing first guarantees
+        // the partition only becomes visible once its contents are durable. (Same
+        // reasoning as DeviceWrapper::sync() for the customised path.)
+        rpi_imager::FileError preMbrFlush = _file->Flush();
+        if (preMbrFlush != rpi_imager::FileError::kSuccess)
+        {
+            qFreeAligned(_firstBlock);
+            _firstBlock = nullptr;
+            DownloadThread::_onDownloadError(_fileErrorToString(preMbrFlush, tr("flushing image before writing partition table")));
+            return;
+        }
+
+        // The partition table was held back until the image was down; this
+        // puts it at sector zero. If the seek fails and the write does not,
+        // those 512 bytes land wherever the file position happens to be --
+        // the end of the image -- and the card is returned with no partition
+        // table and a successful write behind it.
+        const rpi_imager::FileError seekResult = _file->Seek(0);
+        if (seekResult != rpi_imager::FileError::kSuccess)
+        {
+            qFreeAligned(_firstBlock);
+            _firstBlock = nullptr;
+            DownloadThread::_onDownloadError(
+                _fileErrorToString(seekResult, tr("seeking to write the partition table")));
+            return;
+        }
+
         rpi_imager::FileError writeResult = _file->WriteSequential(reinterpret_cast<const std::uint8_t*>(_firstBlock), _firstBlockSize);
         rpi_imager::FileError flushResult = (writeResult == rpi_imager::FileError::kSuccess) ? _file->Flush() : writeResult;
         
@@ -1714,7 +2257,7 @@ void DownloadThread::_writeComplete()
             _firstBlock = nullptr;
             
             rpi_imager::FileError errorToReport = (writeResult != rpi_imager::FileError::kSuccess) ? writeResult : flushResult;
-            DownloadThread::_onDownloadError(_fileErrorToString(errorToReport, tr("writing partition table")));
+            DownloadThread::_onDownloadError(_writeFailureToString(errorToReport, tr("writing partition table")));
             return;
         }
         _bytesWritten += _firstBlockSize;
@@ -1745,6 +2288,26 @@ void DownloadThread::_writeComplete()
 #endif
 
     emit eventFinalSync(static_cast<quint32>(syncTimer.elapsed()), true);
+
+    /* Customisation is written after _verify() and after the MBR, so this is the
+       first point at which all of it is durable and can be read back. Do it
+       before success() -- the entire point is to not show a green card for a
+       device that dropped the settings. */
+    if (!_verifyCustomisation())
+    {
+        _closeFiles();
+        return;
+    }
+
+    /* _verifyCustomisation() returns true when it bailed out early because the
+       write was cancelled, so re-check here: without this a cancelled write
+       reaches success() and the done screen shows a green card. */
+    if (_cancelled)
+    {
+        _closeFiles();
+        return;
+    }
+
     _closeFiles();
 
 #ifdef Q_OS_DARWIN
@@ -1752,27 +2315,313 @@ void DownloadThread::_writeComplete()
     QThread::sleep(1);
 #endif
 
+    // Announce the eject before success() so the done screen never shows a
+    // stale "safe to remove" while the background eject is still running.
+    if (_ejectEnabled)
+        emit ejectStarted();
+
     emit success();
 
     if (_ejectEnabled)
+        _performEject();
+}
+
+void DownloadThread::_performEject()
+{
+    // Give the filesystem a moment to settle before ejecting
+    QThread::msleep(500);
+
+    // Use canonical device path for eject (e.g., /dev/disk on macOS, not rdisk)
+    QString ejectPath = PlatformQuirks::getEjectDevicePath(_filename);
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+    // Through the PAL: dismounting needs the privileges the client no longer
+    // has. Without a helper, LocalShimBackend calls PlatformQuirks::ejectDisk.
+    const auto ejected = rpi_imager::getProcessPrivilegedWriter().eject(ejectPath.toStdString());
+    if (!ejected.ok)
+        qDebug() << "Eject failed:" << QString::fromStdString(ejected.error.detail());
+    const bool succeeded = ejected.ok;
+#else
+    PlatformQuirks::DiskResult result = PlatformQuirks::ejectDisk(ejectPath);
+
+    const bool succeeded = (result == PlatformQuirks::DiskResult::Success);
+#endif
+
+    qDebug() << "Background eject finished for" << ejectPath << "succeeded:" << succeeded;
+    emit ejectFinished(succeeded);
+}
+
+namespace {
+/* Hash through the platform abstraction (CommonCrypto / GnuTLS / CNG) rather
+   than QCryptographicHash, as the rest of the write path does. */
+QByteArray customisationDigest(const QByteArray &contents)
+{
+    AcceleratedCryptographicHash hash(OSLIST_HASH_ALGORITHM);
+    hash.addData(contents);
+    return hash.result();
+}
+} // namespace
+
+/* Re-read the customisation files from the media and compare them against what
+ * we wrote. The whole-image _verify() pass runs *before* customisation, so
+ * without this the customisation writes are the only part of the card nothing
+ * ever checks -- and a card that quietly drops them produces a successful-looking
+ * write that simply won't accept SSH on first boot.
+ *
+ * Correctness depends on defeating three layers of cache:
+ *   1. DeviceWrapper::_blockcache never evicts on sync(), so reading back
+ *      through the same DeviceWrapper would compare our own buffer against
+ *      itself and always pass. We therefore build a *fresh* wrapper here,
+ *      whose cache starts empty.
+ *   2. The OS page cache: bypassed by direct I/O -- O_DIRECT on Linux,
+ *      F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING on Windows -- which is
+ *      normally already active for block devices but can have fallen back to
+ *      buffered at open time, so we re-assert it below and record whether it
+ *      actually took.
+ *   3. The card's or USB bridge's own write cache we cannot defeat. A device
+ *      that serves writes back out of DRAM it never committed will still pass
+ *      this check -- as it already passes _verify() for the same reason. This
+ *      catches the visible failures (dropped writes, truncation, bad geometry),
+ *      not a determined counterfeit.
+ *
+ * Note the asymmetry that makes this safe to ship: a cache we failed to defeat
+ * can only ever return the data we wrote, so caching can produce a false *pass*
+ * but never a false *failure*. A reported mismatch is therefore always real
+ * evidence of a problem, which is why it is safe to hard-fail on one.
+ */
+bool DownloadThread::_verifyCustomisation()
+{
+    if (_customisationDigests.isEmpty())
+        return true;
+
+    emit preparationStatusUpdate(tr("Verifying OS customisation..."));
+    QElapsedTimer verifyTimer;
+    verifyTimer.start();
+
+    /* DeviceWrapper reads in 4 KiB blocks, one seek + read syscall each, and with
+     * direct I/O none of it is cached. That is nothing for the customisation
+     * files themselves (kilobytes) but boot.img is tens of megabytes, i.e.
+     * thousands of syscalls added to every secure-boot write. So content-check
+     * large files only when the user already opted into the cost of a read-back
+     * by enabling verification; always content-check the small ones, whose whole
+     * purpose is the customisation that would otherwise fail silently. Size is
+     * checked for everything either way, since it needs no file read. */
+    constexpr qint64 kAlwaysVerifyMaxBytes = 1024 * 1024;
+
+    QStringList missing, mismatched, sizeMismatched, notContentChecked;
+
+    /* Make sure we are reading the media and not a cache. Direct I/O is normally
+       already on for block devices, in which case this is a no-op; it can have
+       fallen back to buffered at open time, though, so ask for it explicitly.
+       (SetDirectIOEnabled returns success immediately when already in the
+       requested state, so the common path costs nothing. On Windows a real
+       change reopens the handle -- acceptable here because everything is already
+       flushed and synced, and a lost handle only downgrades this check to
+       "not checked".) */
+    bool cacheBypassed = _file->IsDirectIOEnabled();
+    if (!cacheBypassed)
     {
-        // Use canonical device path for eject (e.g., /dev/disk on macOS, not rdisk)
-        QString ejectPath = PlatformQuirks::getEjectDevicePath(_filename);
-        eject_disk(ejectPath.toLocal8Bit().constData());
+        cacheBypassed = _file->SetDirectIOEnabled(true) == rpi_imager::FileError::kSuccess
+                        && _file->IsDirectIOEnabled();
+        qDebug() << "DownloadThread: direct I/O was off before customisation read-back; now"
+                 << (cacheBypassed ? "enabled" : "still off");
     }
+
+    /* Belt and braces: drop any clean pages the OS may still be holding for this
+       range. Effective on Linux (fadvise DONTNEED); a flush-only no-op on
+       Windows. Everything was synced above, so no dirty pages should remain. */
+    _file->PrepareForSequentialRead(0, _bytesWritten.load());
+
+    try
+    {
+        DeviceWrapper dw(_file.get());
+        DeviceWrapperFatPartition *fat = dw.fatPartition(1);
+        if (!fat)
+            throw std::runtime_error("boot partition not found");
+
+        for (auto it = _customisationDigests.constBegin(); it != _customisationDigests.constEnd(); ++it)
+        {
+            if (_cancelled)
+                return true;
+
+            if (!fat->fileExists(it.key()))
+            {
+                missing << it.key();
+                continue;
+            }
+
+            if (it.value().size > kAlwaysVerifyMaxBytes && !_verifyEnabled)
+            {
+                /* Skipping the content read is the whole point of this branch,
+                   but the length is in the directory entry, so checking it
+                   costs one seek rather than a block-by-block read of the
+                   file. Worth doing: for a secure-boot write the large file is
+                   the signed bootloader payload, and a short one leaves a
+                   board that will not boot. */
+                const qint64 recorded = fat->fileSize(it.key());
+                if (recorded >= 0 && recorded != it.value().size)
+                    sizeMismatched << it.key();
+                else
+                    notContentChecked << it.key();
+                continue;
+            }
+
+            const QByteArray actual = fat->readFile(it.key());
+            if (actual.size() != it.value().size)
+                sizeMismatched << it.key();
+            else if (customisationDigest(actual) != it.value().digest)
+                mismatched << it.key();
+        }
+
+        /* Read-only use never marks a block dirty, so the destructor's sync()
+           is a no-op and cannot write anything back. */
+    }
+    catch (std::runtime_error &err)
+    {
+        /* We could not perform the check at all (unreadable or unexpected
+           partition layout). That is not evidence the customisation is bad, so
+           warn and let the write stand rather than failing a good card. */
+        qDebug() << "DownloadThread: could not verify customisation:" << err.what();
+        emit eventCustomisationVerify(static_cast<quint32>(verifyTimer.elapsed()), false,
+                                      QString("%1 files; not checked: %2")
+                                          .arg(_customisationDigests.size()).arg(err.what()));
+        return true;
+    }
+
+    /* Never report full coverage when some files were only size-checked, and
+       always record whether the read actually bypassed the OS cache -- a pass is
+       only as strong as the cache bypass, whereas a failure is trustworthy
+       either way (see the asymmetry noted above). */
+    const QString coverage = QString("%1 files; content-checked: %2; cache-bypassed: %3")
+        .arg(_customisationDigests.size())
+        .arg(_customisationDigests.size() - notContentChecked.size())
+        .arg(cacheBypassed ? "yes" : "no");
+
+    if (missing.isEmpty() && mismatched.isEmpty() && sizeMismatched.isEmpty())
+    {
+        qDebug() << "DownloadThread: customisation verified;" << coverage
+                 << (notContentChecked.isEmpty() ? "" : "size-only: " + notContentChecked.join(","));
+        emit eventCustomisationVerify(static_cast<quint32>(verifyTimer.elapsed()), true, coverage);
+        return true;
+    }
+
+    QStringList affected = missing + sizeMismatched + mismatched;
+    affected.sort();
+    qDebug() << "DownloadThread: customisation verification FAILED - missing:" << missing
+             << "truncated:" << sizeMismatched << "corrupted:" << mismatched;
+    emit eventCustomisationVerify(static_cast<quint32>(verifyTimer.elapsed()), false,
+                                  QString("%1; missing: %2; truncated: %3; corrupted: %4")
+                                      .arg(coverage, missing.join(","),
+                                           sizeMismatched.join(","), mismatched.join(",")));
+
+    /* Route through _onDownloadError() like every other failure in
+       _writeComplete(): it marks the write cancelled, drops the device handle and
+       refreshes the OS disk view. We have just rewritten the partition table, so
+       on Windows skipping that refresh can leave the drive with no letter. */
+    DownloadThread::_onDownloadError(
+        tr("The OS customisation settings were not stored correctly on the device. "
+           "The following files are missing or damaged: %1.\n\n"
+           "The device accepted the data but did not keep it, which usually means the "
+           "SD card or USB adapter is failing or counterfeit. The image itself was "
+           "written correctly, but the device would not have applied your settings on "
+           "first boot (so you would not have been able to connect to it). Try a "
+           "different card or card reader.").arg(affected.join(", ")));
+    return false;
+}
+
+// Calculate and emit verification read throughput periodically
+void DownloadThread::_emitVerifyThroughput()
+{
+    qint64 elapsed = _verifyThroughputTimer.elapsed();
+    if (elapsed < 500)
+        return;
+    qint64 bytesDelta = _lastVerifyNow.load() - _verifyThroughputBytes;
+    quint32 throughputKBps = 0;
+    if (bytesDelta > 0) {
+        throughputKBps = static_cast<quint32>((bytesDelta * 1000) / (elapsed * 1024));
+    }
+    _verifyThroughputBytes = _lastVerifyNow.load();
+    _verifyThroughputTimer.restart();
+    emit bottleneckStateChanged(BottleneckState::Verifying, throughputKBps);
 }
 
 bool DownloadThread::_verify()
 {
     _lastVerifyNow = 0;
     _verifyTotal = _file->Tell();
-    
+    _verifyThroughputBytes = 0;
+    _verifyThroughputTimer.start();
+
+    QElapsedTimer t1;
+    t1.start();
+
+    // Fast path: ask the FileOperations impl to hash the device range
+    // itself. On the macOS helper-routed path this hashes inside the
+    // helper - no data crosses the XPC boundary, just the 32-byte
+    // digest. Implementations that don't support this (legacy paths,
+    // tests) return supported=false and we fall through to the
+    // read-and-hash loop below.
+    //
+    // Layout of the data being hashed must match the write-time hash:
+    //   firstBlock (held in client memory, written to disk last) ||
+    //   device[firstBlockSize..sourceTotal]
+    // where sourceTotal stops short of the zeroes that padded the last block:
+    // the write hash left them out so it would match the source's own hash.
+    const quint64 sourceTotal = (quint64)_verifyTotal - std::min<quint64>(_paddingBytes, _verifyTotal);
+    {
+        const std::uint8_t* prefix = _firstBlock
+            ? reinterpret_cast<const std::uint8_t*>(_firstBlock)
+            : nullptr;
+        const std::size_t prefix_len = _firstBlock
+            ? (std::size_t)std::min<quint64>(_firstBlockSize, sourceTotal)
+            : 0;
+        const std::uint64_t device_off = (std::uint64_t)_firstBlockSize;
+        const std::uint64_t device_len = sourceTotal > device_off ? sourceTotal - device_off : 0;
+
+        auto fast = _file->FastVerifySha256(prefix, prefix_len,
+                                              device_off, device_len,
+                                              [this, device_off](std::uint64_t hashed) {
+            _lastVerifyNow.store(static_cast<qint64>(device_off + hashed));
+            _emitVerifyThroughput();
+            _onVerifyProgress();
+            return !_cancelled;
+        });
+        // As the read-back loop below: a cancel is not a failure.
+        if (fast.supported && fast.error == rpi_imager::FileError::kCancelled) {
+            return true;
+        }
+        if (fast.supported && fast.error == rpi_imager::FileError::kSuccess) {
+            QByteArray helper_digest(fast.digest.data(),
+                                       (int)fast.digest.size());
+            QByteArray write_digest = _writehash.result();
+            qDebug() << "Fast-verify hash:" << helper_digest.toHex();
+            qDebug() << "Fast-verify done in" << t1.elapsed() / 1000.0 << "seconds";
+            const bool match = (helper_digest == write_digest);
+            emit eventVerify(static_cast<quint32>(t1.elapsed()), match,
+                             write_digest.toHex(), helper_digest.toHex());
+            _lastVerifyNow.store(_verifyTotal.load());
+            _onVerifyProgress();
+            if (match) return true;
+            // Hash mismatch - fall through with the usual error
+            // emission. We don't fall back to the slow loop here;
+            // mismatch is mismatch.
+            DownloadThread::_onDownloadError(tr("Verification failed.<br>"
+                                                "Contents of storage did not match what was written to it."));
+            return false;
+        }
+        if (fast.supported && fast.error != rpi_imager::FileError::kSuccess) {
+            // Real I/O error during fast verify. Surface it; don't
+            // silently fall back to slow path.
+            qWarning() << "FastVerifySha256 reported error" << (int)fast.error;
+            DownloadThread::_onDownloadError(tr("Error reading from storage.<br>"
+                                                "SD card may be broken."));
+            return false;
+        }
+        // fast.supported == false → fall through to read-and-hash.
+    }
+
     // Use adaptive buffer size based on file size and system memory for optimal verification performance
     size_t verifyBufferSize = SystemMemoryManager::instance().getAdaptiveVerifyBufferSize(_verifyTotal);
     char *verifyBuf = (char *) qMallocAligned(verifyBufferSize, 4096);
-    
-    QElapsedTimer t1;
-    t1.start();
     
     qDebug() << "Post-write verification using" << verifyBufferSize/1024 << "KB buffer for" 
              << _verifyTotal/(1024*1024) << "MB image";
@@ -1781,13 +2630,16 @@ bool DownloadThread::_verify()
     // Invalidates cache and enables read-ahead hints
     _file->PrepareForSequentialRead(0, _verifyTotal);
 
+    // Device bytes read so far that belong to the source, and so are hashed.
+    quint64 hashed = 0;
     if (!_firstBlock)
     {
         _file->Seek(0);
     }
     else
     {
-        _verifyhash.addData(_firstBlock, _firstBlockSize);
+        hashed = std::min<quint64>(_firstBlockSize, sourceTotal);
+        _verifyhash.addData(_firstBlock, static_cast<qint64>(hashed));
         _file->Seek(_firstBlockSize);
         _lastVerifyNow += _firstBlockSize;
     }
@@ -1805,9 +2657,15 @@ bool DownloadThread::_verify()
             return false;
         }
 
-        _verifyhash.addData(verifyBuf, static_cast<qint64>(lenRead));
+        // Whole blocks are read, as O_DIRECT requires; the padding at the end
+        // of the last one is not hashed.
+        const quint64 toHash = std::min<quint64>(lenRead, sourceTotal - std::min(hashed, sourceTotal));
+        _verifyhash.addData(verifyBuf, static_cast<qint64>(toHash));
+        hashed += toHash;
         _lastVerifyNow += static_cast<qint64>(lenRead);
-        
+
+        _emitVerifyThroughput();
+
         // Allow subclasses to emit progress updates
         _onVerifyProgress();
     }
@@ -1816,7 +2674,19 @@ bool DownloadThread::_verify()
     qDebug() << "Verify hash:" << _verifyhash.result().toHex();
     qDebug() << "Verify done in" << t1.elapsed() / 1000.0 << "seconds";
 
-    if (_verifyhash.result() == _writehash.result() || !_verifyEnabled || _cancelled)
+    // Verification that did not happen is not verification that passed.
+    //
+    // Disabled, or cancelled partway, this used to emit the same success
+    // event as a clean read-back. That event becomes a HashComputation entry
+    // in the performance report -- the file someone exports and attaches to a
+    // bug report about a card that will not boot -- so it read as "post-write
+    // verification succeeded" with an empty verify hash next to it. Saying
+    // nothing is the honest answer; the absence of the event is what tells a
+    // reader it did not run.
+    if (!_verifyEnabled || _cancelled)
+        return true;
+
+    if (_verifyhash.result() == _writehash.result())
     {
         emit eventVerify(static_cast<quint32>(t1.elapsed()), true, 
                          _writehash.result().toHex(), _verifyhash.result().toHex());
@@ -1875,23 +2745,20 @@ void DownloadThread::_updateBottleneckState()
     
     // Calculate current write throughput for display
     qint64 currentBytes = _bytesWritten.load();
-    static qint64 lastThroughputBytes = 0;
-    static QElapsedTimer throughputTimer;
-    static bool throughputTimerStarted = false;
-    
-    if (!throughputTimerStarted) {
-        throughputTimer.start();
-        throughputTimerStarted = true;
-        lastThroughputBytes = currentBytes;
+
+    if (!_throughputTimerStarted) {
+        _throughputTimer.start();
+        _throughputTimerStarted = true;
+        _lastThroughputBytes = currentBytes;
     } else {
-        qint64 elapsed = throughputTimer.elapsed();
+        qint64 elapsed = _throughputTimer.elapsed();
         if (elapsed >= 500) {  // Update throughput every 500ms
-            qint64 bytesDelta = currentBytes - lastThroughputBytes;
+            qint64 bytesDelta = currentBytes - _lastThroughputBytes;
             if (bytesDelta > 0 && elapsed > 0) {
                 throughputKBps = static_cast<quint32>((bytesDelta * 1000) / (elapsed * 1024));
             }
-            lastThroughputBytes = currentBytes;
-            throughputTimer.restart();
+            _lastThroughputBytes = currentBytes;
+            _throughputTimer.restart();
         }
     }
     
@@ -1906,14 +2773,12 @@ void DownloadThread::_updateBottleneckState()
         // Same state, reset timer and emit periodic throughput updates
         _bottleneckTimer.restart();
         // Emit throughput updates even when state hasn't changed (every 500ms)
-        static QElapsedTimer updateTimer;
-        static bool updateTimerStarted = false;
-        if (!updateTimerStarted) {
-            updateTimer.start();
-            updateTimerStarted = true;
-        } else if (updateTimer.elapsed() >= 500) {
+        if (!_throughputUpdateTimerStarted) {
+            _throughputUpdateTimer.start();
+            _throughputUpdateTimerStarted = true;
+        } else if (_throughputUpdateTimer.elapsed() >= 500) {
             emit bottleneckStateChanged(_currentBottleneck, throughputKBps);
-            updateTimer.restart();
+            _throughputUpdateTimer.restart();
         }
     }
 }
@@ -2052,6 +2917,11 @@ void DownloadThread::setVerifyEnabled(bool verify)
     _verifyEnabled = verify;
 }
 
+void DownloadThread::setEjectEnabled(bool eject)
+{
+    _ejectEnabled = eject;
+}
+
 bool DownloadThread::isImage()
 {
     return true;
@@ -2124,32 +2994,47 @@ void DownloadThread::setDebugAsyncIO(bool enabled)
     qDebug() << "DownloadThread: Async I/O" << (enabled ? "enabled" : "disabled");
 }
 
-void DownloadThread::setDebugAsyncQueueDepth(int depth)
+int DownloadThread::safeAsyncQueueDepth(int requestedDepth, qint64 availableMemMB,
+                                        size_t writeBlockSize)
 {
     // Hard cap at 256 to prevent resource exhaustion
     const int maxDepth = 256;
-    int requestedDepth = (depth < 1) ? 1 : ((depth > maxDepth) ? maxDepth : depth);
-    
+    requestedDepth = (requestedDepth < 1) ? 1
+                                          : ((requestedDepth > maxDepth) ? maxDepth : requestedDepth);
+
+    if (writeBlockSize == 0 || availableMemMB <= 0)
+        return requestedDepth;
+
     // Memory-based sanity check: warn if queue depth would use excessive memory
     // With 8MB write blocks, each pending write uses 8MB of ring buffer memory
-    qint64 availableMemMB = SystemMemoryManager::instance().getAvailableMemoryMB();
-    size_t writeBlockSize = SystemMemoryManager::instance().getOptimalWriteBufferSize();
     size_t estimatedMemoryMB = (requestedDepth * writeBlockSize) / (1024 * 1024);
-    
+
     if (estimatedMemoryMB > static_cast<size_t>(availableMemMB / 2)) {
         // Queue depth would use more than 50% of available RAM - cap it
         int safeDepth = static_cast<int>((availableMemMB * 1024 * 1024 / 2) / writeBlockSize);
         safeDepth = qMax(4, qMin(safeDepth, requestedDepth));
-        
+
         qDebug() << "DownloadThread: WARNING - Requested queue depth" << requestedDepth
                  << "would use" << estimatedMemoryMB << "MB (only" << availableMemMB << "MB available)."
                  << "Capping to" << safeDepth;
         requestedDepth = safeDepth;
     }
-    
+
+    return requestedDepth;
+}
+
+void DownloadThread::setDebugAsyncQueueDepth(int depth)
+{
+    const int requestedDepth = safeAsyncQueueDepth(
+        depth,
+        SystemMemoryManager::instance().getAvailableMemoryMB(),
+        SystemMemoryManager::instance().getOptimalWriteBufferSize());
+
     _debugAsyncQueueDepth = requestedDepth;
+    const size_t writeBlockSize = SystemMemoryManager::instance().getOptimalWriteBufferSize();
     qDebug() << "DownloadThread: Async queue depth set to" << _debugAsyncQueueDepth
-             << "(estimated memory:" << estimatedMemoryMB << "MB)";
+             << "(estimated memory:"
+             << ((_debugAsyncQueueDepth * writeBlockSize) / (1024 * 1024)) << "MB)";
 }
 
 void DownloadThread::setDebugIPv4Only(bool enabled)
@@ -2162,6 +3047,18 @@ void DownloadThread::setDebugSkipEndOfDevice(bool enabled)
 {
     _debugSkipEndOfDevice = enabled;
     qDebug() << "DownloadThread: Skip end-of-device operations" << (enabled ? "enabled (for counterfeit cards)" : "disabled");
+}
+
+void DownloadThread::setDebugIgnoreDeviceLimits(bool enabled)
+{
+    _debugIgnoreDeviceLimits = enabled;
+    qDebug() << "DownloadThread: Ignore device I/O limits" << (enabled ? "enabled" : "disabled");
+}
+
+void DownloadThread::_recordCustomisationWrite(const QString &filename, const QByteArray &contents)
+{
+    _customisationDigests.insert(filename,
+        CustomisationExpectation{ contents.size(), customisationDigest(contents) });
 }
 
 bool DownloadThread::_customizeImage()
@@ -2211,22 +3108,10 @@ bool DownloadThread::_customizeImage()
             QByteArray config = fat->readFile("config.txt");
 
             for (const QByteArray& item : std::as_const(configItems))
-            {
-                if (config.contains("#"+item)) {
-                    // Uncomment existing line
-                    config.replace("#"+item, item);
-                } else if (config.contains("\n"+item)) {
-                    // config.txt already contains the line
-                } else {
-                    // Append new line to config.txt
-                    if (config.right(1) != QByteArray("\n"))
-                        config += "\n"+item+"\n";
-                    else
-                        config += item+"\n";
-                }
-            }
+                config = mergeConfigTxtItem(config, item);
 
             fat->writeFile("config.txt", config);
+            _recordCustomisationWrite("config.txt", config);
         }
 
         // init_format decision is owned by ImageWriter; no auto-detection here
@@ -2237,29 +3122,48 @@ bool DownloadThread::_customizeImage()
             // No need to add them here anymore
             if (_initFormat == "systemd") {
                 fat->writeFile("firstrun.sh", _firstrun);
-                _cmdline += " systemd.run=/boot/firstrun.sh systemd.run_success_action=reboot systemd.unit=kernel-command-line.target";
+                _recordCustomisationWrite("firstrun.sh", _firstrun);
+                _cmdline += rpi_cmdline::systemdFirstRun();
+            } else if (_initFormat == "rpi-preseed") {
+                // rpi-preseed applies /boot/firmware/rpi-preseed.toml on first
+                // boot; its units are gated on the file's presence, so no
+                // cmdline entry is required.
+                fat->writeFile("rpi-preseed.toml", _firstrun);
+                _recordCustomisationWrite("rpi-preseed.toml", _firstrun);
             }
         }
 
         auto initCloud = _initFormat == "cloudinit" || _initFormat == "cloudinit-rpi";
+        auto hasCloudContent = !_cloudinit.isEmpty() || !_cloudinitNetwork.isEmpty();
         qDebug() << "_customizeImage: _initFormat=" << _initFormat << "initCloud=" << initCloud << "_cloudinit.isEmpty()=" << _cloudinit.isEmpty();
-        if (initCloud) {
+        if (initCloud && hasCloudContent) {
             // Write meta-data file for NoCloud datasource
             // cloud-init requires meta-data to be present for proper datasource detection
             // instance-id should be unique per imaging to ensure cloud-init processes user-data
-            QByteArray metadata = "instance-id: rpi-imager-" + 
-                QByteArray::number(QDateTime::currentMSecsSinceEpoch()) + "\n";
+            const QByteArray instanceId = rpi_cmdline::newInstanceId();
+            const QByteArray metadata = rpi_cmdline::nocloudMetaData(instanceId);
             fat->writeFile("meta-data", metadata);
+            _recordCustomisationWrite("meta-data", metadata);
+
+            // Expose datasource type and instance-id on kernel cmdline so that
+            // cloud-init's check_instance_id() can validate the cache without
+            // reading from seed_dirs (which are never populated for this
+            // deployment pattern). Without this, the NoCloud datasource cache
+            // is invalidated on every reboot (/run is tmpfs), forcing a full
+            // re-discovery from /boot/firmware on every boot.
+            _cmdline += rpi_cmdline::nocloudDatasource(instanceId);
 
             if (!_cloudinit.isEmpty())
             {
                 _cloudinit = "#cloud-config\n"+_cloudinit;
                 fat->writeFile("user-data", _cloudinit);
+                _recordCustomisationWrite("user-data", _cloudinit);
             }
 
             if (!_cloudinitNetwork.isEmpty())
             {
                 fat->writeFile("network-config", _cloudinitNetwork);
+                _recordCustomisationWrite("network-config", _cloudinitNetwork);
             }
         }
 
@@ -2270,6 +3174,7 @@ bool DownloadThread::_customizeImage()
             cmdline += _cmdline;
 
             fat->writeFile("cmdline.txt", cmdline);
+            _recordCustomisationWrite("cmdline.txt", cmdline);
         }
         
         // Sync before secure boot processing (writes partition table/MBR)
@@ -2292,7 +3197,14 @@ bool DownloadThread::_customizeImage()
     catch (std::runtime_error &err)
     {
         emit eventCustomisation(static_cast<quint32>(customTimer.elapsed()), false, metadata);
-        emit error(err.what());
+        // Say what was being attempted. What comes out of here is the disk
+        // parser's own words -- "MBR does not have valid signature",
+        // "Partition does not exist" -- and on their own they read as though
+        // the card had failed. What has actually happened is that the image
+        // has no boot partition to put the settings on, which is the answer
+        // when the file chosen is not a Pi image at all.
+        emit error(tr("Could not apply the OS customisation: %1")
+                       .arg(QString::fromUtf8(err.what())));
         return false;
     }
 
@@ -2336,10 +3248,11 @@ bool DownloadThread::_createSecureBootFiles(DeviceWrapperFatPartition *fat)
     // Separate customization files from boot files
     // Customization files must remain alongside boot.img and boot.sig
     QStringList customizationFiles = {
-        "firstrun.sh",      // systemd init customization
-        "user-data",        // cloud-init customization
-        "meta-data",        // cloud-init metadata
-        "network-config"    // cloud-init network customization
+        "firstrun.sh",       // systemd init customization
+        "user-data",         // cloud-init customization
+        "meta-data",         // cloud-init metadata
+        "network-config",    // cloud-init network customization
+        "rpi-preseed.toml"   // rpi-preseed customization
     };
     
     QMap<QString, QByteArray> bootFiles;
@@ -2488,9 +3401,16 @@ bool DownloadThread::_createSecureBootFiles(DeviceWrapperFatPartition *fat)
 
     // NOW write boot.img and boot.sig to the cleaned partition
     emit preparationStatusUpdate(tr("Writing signed boot files..."));
+    /* Everything recorded by _customizeImage() has just been deleted from the
+       partition and folded into boot.img (config.txt and cmdline.txt among
+       them), so those expectations no longer describe the on-disk state.
+       Rebuild the set from what actually survives here. */
+    _customisationDigests.clear();
     try {
         fat->writeFile("boot.img", bootImgData);
         fat->writeFile("boot.sig", bootSigData);
+        _recordCustomisationWrite("boot.img", bootImgData);
+        _recordCustomisationWrite("boot.sig", bootSigData);
         qDebug() << "DownloadThread: secure boot files written successfully";
     }
     catch (std::runtime_error &err) {
@@ -2506,6 +3426,12 @@ bool DownloadThread::_createSecureBootFiles(DeviceWrapperFatPartition *fat)
         emit preparationStatusUpdate(tr("Writing customization files..."));
         qDebug() << "DownloadThread: writing" << customFiles.size() << "customization files back";
         for (auto it = customFiles.constBegin(); it != customFiles.constEnd(); ++it) {
+            /* Record the expectation before attempting the write. If the write
+               below fails we deliberately swallow it (a partial secure-boot
+               partition is still worth finishing), but the recorded digest
+               means _verifyCustomisation() will catch it and fail loudly
+               instead of handing back a card that silently won't customise. */
+            _recordCustomisationWrite(it.key(), it.value());
             try {
                 fat->writeFile(it.key(), it.value());
                 qDebug() << "DownloadThread: wrote customization file:" << it.key();

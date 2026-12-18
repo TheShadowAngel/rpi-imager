@@ -17,7 +17,7 @@ QT_BUILD_COMMON_LOADED=1
 # =============================================================================
 
 # Qt Version Configuration
-QT_VERSION_DEFAULT="6.9.3"    # Default version for all platforms
+QT_VERSION_DEFAULT="6.12.0"    # Default version for all platforms
 
 # Build Configuration Defaults
 PREFIX_DEFAULT="/opt/Qt"       # Base installation prefix (version will be appended)
@@ -26,6 +26,8 @@ CLEAN_BUILD_DEFAULT=1          # Clean the build directory by default
 SKIP_DEPENDENCIES_DEFAULT=0    # Don't skip installing dependencies by default
 VERBOSE_BUILD_DEFAULT=0        # By default, don't show verbose build output
 UNPRIVILEGED_DEFAULT=0         # By default, allow sudo usage
+SANITIZE_DEFAULT=""            # No sanitiser in the shipping build
+COMPILER_DEFAULT=""            # Use whatever configure picks
 
 # Platform Detection
 PLATFORM=$(uname -s)
@@ -68,6 +70,8 @@ init_common_variables() {
     SKIP_DEPENDENCIES="${SKIP_DEPENDENCIES:-$SKIP_DEPENDENCIES_DEFAULT}"
     VERBOSE_BUILD="${VERBOSE_BUILD:-$VERBOSE_BUILD_DEFAULT}"
     UNPRIVILEGED="${UNPRIVILEGED:-$UNPRIVILEGED_DEFAULT}"
+    SANITIZE="${SANITIZE:-$SANITIZE_DEFAULT}"
+    COMPILER="${COMPILER:-$COMPILER_DEFAULT}"
     
     # macOS-specific defaults
     UNIVERSAL_BUILD="${UNIVERSAL_BUILD:-0}"
@@ -87,6 +91,7 @@ init_common_variables() {
     
     # Export for use in subprocesses
     export QT_VERSION QT_MAJOR_VERSION PREFIX CORES BUILD_TYPE BASE_DIR
+    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$CORES}"
 }
 
 # Function to parse common command line arguments
@@ -123,6 +128,12 @@ parse_common_args() {
                 ;;
             --verbose)
                 VERBOSE_BUILD=1
+                ;;
+            --sanitize=*)
+                SANITIZE="${1#*=}"
+                ;;
+            --compiler=*)
+                COMPILER="${1#*=}"
                 ;;
             --unprivileged)
                 UNPRIVILEGED=1
@@ -211,6 +222,13 @@ print_common_config() {
 # Function to create common build directories
 create_build_directories() {
     build_dir_suffix="${1:-}"
+
+    # A sanitiser build gets a directory of its own. It uses a different
+    # compiler and different flags from the shipping build, and CMake caches
+    # both -- so sharing a directory silently reuses whichever came first.
+    if [ -n "$SANITIZE" ]; then
+        build_dir_suffix="${build_dir_suffix:+$build_dir_suffix-}$SANITIZE"
+    fi
     
     if [ -n "$build_dir_suffix" ]; then
         BUILD_DIR="$PWD/qt-build-$build_dir_suffix"
@@ -237,23 +255,87 @@ download_qt_source() {
             download_url="https://download.qt.io/official_releases/qt/${QT_VERSION%.*}/$QT_VERSION/single/qt-everywhere-src-$QT_VERSION.tar.xz"
             
             if command -v curl >/dev/null 2>&1; then
-                curl -L -o "qt-everywhere-src-$QT_VERSION.tar.xz" "$download_url"
+                curl -fL -o "qt-everywhere-src-$QT_VERSION.tar.xz" "$download_url"
             elif command -v wget >/dev/null 2>&1; then
-                wget "$download_url"
+                wget -O "qt-everywhere-src-$QT_VERSION.tar.xz" "$download_url"
             else
                 echo "Error: Neither wget nor curl found. Please install one of them."
+                cd "$_orig_dir" || return 1
+                return 1
+            fi
+
+            archive="qt-everywhere-src-$QT_VERSION.tar.xz"
+            if ! xz -t "$archive" 2>/dev/null; then
+                echo "Error: Download of Qt $QT_VERSION failed (not a valid .tar.xz archive)."
+                echo "URL: $download_url"
+                echo "Check that the version exists at https://download.qt.io/official_releases/qt/"
+                rm -f "$archive"
                 cd "$_orig_dir" || return 1
                 return 1
             fi
         fi
         
         echo "Extracting Qt source..."
-        tar xf "qt-everywhere-src-$QT_VERSION.tar.xz"
+        tar --no-same-owner -xf "qt-everywhere-src-$QT_VERSION.tar.xz"
     else
         echo "Qt source already extracted"
     fi
     
     cd "$_orig_dir" || return 1
+    
+    apply_qt_patches
+}
+
+# Apply distro patches to extracted Qt sources (idempotent).
+apply_qt_patches() {
+    _src="$DOWNLOAD_DIR/qt-everywhere-src-$QT_VERSION"
+    _patch_dir="$BASE_DIR/patches"
+    _target="$_src/qtbase/src/corelib/kernel/qtestsupport_core.cpp"
+
+    if [ ! -d "$_src" ]; then
+        return 0
+    fi
+
+    # 32-bit hosts: std::atomic<std::chrono::milliseconds> is not always lock-free.
+    # Qt 6.11.2 dropped the assert, so only patch sources that still carry it.
+    case "$ARCH" in
+        arm|armv6l|armv7l|armhf)
+            if [ -f "$_target" ] && grep -q 'is_always_lock_free);' "$_target" \
+                && ! grep -q '__SIZEOF_POINTER__ >= 8' "$_target"; then
+                echo "Applying Qt arm32 patch: qtestsupport chrono atomic static_assert"
+                if [ -f "$_patch_dir/qt6-qtestsupport-chrono-atomic-32bit.patch" ]; then
+                    (cd "$_src" && patch -p1 -N -i "$_patch_dir/qt6-qtestsupport-chrono-atomic-32bit.patch") || true
+                else
+                    sed -i '/static_assert(std::atomic<std::chrono::milliseconds>::is_always_lock_free);/i\
+#if __SIZEOF_POINTER__ >= 8' "$_target"
+                    sed -i '/static_assert(std::atomic<std::chrono::milliseconds>::is_always_lock_free);/a\
+#endif' "$_target"
+                fi
+            fi
+            ;;
+    esac
+
+    if [ -d "$_patch_dir" ]; then
+        for _patch in "$_patch_dir"/*.patch; do
+            [ -f "$_patch" ] || continue
+            case "$(basename "$_patch")" in
+                qt6-qtestsupport-chrono-atomic-32bit.patch)
+                    continue
+                    ;;
+            esac
+            # Fatal on failure: a patch that no longer applies would ship
+            # Qt without the fix.
+            if (cd "$_src" && patch -p1 -R -s -f --dry-run -i "$_patch") >/dev/null 2>&1; then
+                echo "Qt patch already applied: $(basename "$_patch")"
+            else
+                echo "Applying Qt patch: $(basename "$_patch")"
+                if ! (cd "$_src" && patch -p1 -N -i "$_patch"); then
+                    echo "Error: Qt patch $(basename "$_patch") does not apply to Qt $QT_VERSION" >&2
+                    return 1
+                fi
+            fi
+        done
+    fi
 }
 
 # Function to clean build directory if requested
@@ -273,7 +355,42 @@ clean_build_directory() {
 # Usage: get_base_config_opts
 # Returns the common base options used by all builds
 get_base_config_opts() {
-    echo "-prefix \"$PREFIX\" -opensource -confirm-license"
+    _sanitize_opt=""
+    if [ -n "$SANITIZE" ]; then
+        _sanitize_opt=" -sanitize $SANITIZE"
+    fi
+    echo "-prefix \"$PREFIX\" -opensource -confirm-license$_sanitize_opt"
+}
+
+# Point the build at a named compiler, if one was asked for.
+# Usage: apply_compiler_choice
+apply_compiler_choice() {
+    [ -n "$COMPILER" ] || return 0
+    case "$COMPILER" in
+        clang*)
+            CC="$COMPILER"
+            CXX="$(echo "$COMPILER" | sed 's/^clang/clang++/')"
+            ;;
+        gcc*)
+            CC="$COMPILER"
+            CXX="$(echo "$COMPILER" | sed 's/^gcc/g++/')"
+            ;;
+        *)
+            CC="$COMPILER"
+            CXX="$COMPILER"
+            ;;
+    esac
+    command -v "$CC" > /dev/null 2>&1 || { echo "No such compiler: $CC" >&2; exit 1; }
+    command -v "$CXX" > /dev/null 2>&1 || { echo "No such compiler: $CXX" >&2; exit 1; }
+    export CC CXX
+
+    # Qt's configure does not take CC/CXX from the environment, so the choice
+    # has to reach CMake as cache entries or the build silently uses the
+    # system compiler. Which matters: a ThreadSanitizer build made with the
+    # wrong compiler still links, and then refuses to run.
+    COMPILER_CMAKE_OPTS="-DCMAKE_C_COMPILER=$(command -v "$CC") -DCMAKE_CXX_COMPILER=$(command -v "$CXX")"
+    export COMPILER_CMAKE_OPTS
+    echo "Building with $CC / $CXX"
 }
 
 # Function to get build type options
@@ -298,14 +415,20 @@ get_build_type_opts() {
 # build_examples: ON or OFF (default: OFF)
 get_cmake_opts() {
     build_examples="${1:-OFF}"
-    echo "-- -DQT_BUILD_TESTS=OFF -DQT_BUILD_EXAMPLES=$build_examples"
+    _link_extra=""
+    case "$ARCH" in
+        arm|armv6l|armv7l|armhf)
+            _link_extra="-DCMAKE_EXE_LINKER_FLAGS=-latomic -DCMAKE_SHARED_LINKER_FLAGS=-latomic"
+            ;;
+    esac
+    echo "-- -DQT_BUILD_TESTS=OFF -DQT_BUILD_EXAMPLES=$build_examples -DCMAKE_BUILD_PARALLEL_LEVEL=$CORES $_link_extra ${COMPILER_CMAKE_OPTS:-}"
 }
 
 # Function to get common module skip options
 # Usage: get_common_skip_opts
 # Returns options to skip modules not needed on any platform
 get_common_skip_opts() {
-    echo "-skip qt3d -skip qtandroidextras -skip qtwinextras"
+    echo ""
 }
 
 # =============================================================================
@@ -436,13 +559,9 @@ EOF
 
     # Add macOS-specific settings
     if [ "$IS_MACOS" -eq 1 ]; then
-        # Use the same deployment target as setup_macos_flags
-        _macos_major=$(sw_vers -productVersion | cut -d. -f1)
-        if [ "$_macos_major" -ge 11 ]; then
-            _deploy_target="11.0"
-        else
-            _deploy_target="10.15"
-        fi
+        # Qt 6.12 supports macOS 14.4 and later.
+        # Keep this in sync with setup_macos_flags and src/CMakeLists.txt.
+        _deploy_target="14.4"
         cat >> "$toolchain_file" << EOF
 
 # macOS specific settings
@@ -476,6 +595,7 @@ run_qt_configure() {
     config_opts="$1"
     
     echo "Configuring Qt with options: $config_opts"
+    echo "Note: configure is single-threaded; compile will use $CORES jobs (CMAKE_BUILD_PARALLEL_LEVEL=$CORES)"
     
     if [ "$VERBOSE_BUILD" -eq 1 ]; then
         eval "\"$DOWNLOAD_DIR/qt-everywhere-src-$QT_VERSION/configure\" $config_opts -verbose"
@@ -590,6 +710,14 @@ Common options:
   --skip-dependencies  Skip installing build dependencies
   --verbose            Show verbose build output
   --unprivileged       Run without sudo (skips dependency installation)
+  --sanitize=WHICH     Build Qt with a sanitiser (address, thread, undefined).
+                       Only useful for testing the application against an
+                       instrumented Qt: without it, a sanitiser sees no
+                       synchronisation inside Qt and reports races that are
+                       not there. Needs a compiler whose runtime supports
+                       this kernel -- on a 47-bit VMA, ThreadSanitizer needs
+                       clang 24 or newer.
+  --compiler=CC        Compiler basename to build with, e.g. clang-24.
   -h, --help           Show this help message
 EOF
 
@@ -705,17 +833,14 @@ setup_macos_flags() {
     fi
     
     MACOS_VERSION=$(sw_vers -productVersion)
-    MACOS_MAJOR=$(echo "$MACOS_VERSION" | cut -d. -f1)
-    
+
     echo "Detected macOS $MACOS_VERSION"
-    
+
+    # Qt 6.12 supports macOS 14.4 and later.
+    # Keep this in sync with the toolchain file above and src/CMakeLists.txt.
     if [ "$UNIVERSAL_BUILD" -eq 1 ]; then
         echo "  Optimizing for Universal Binary (Intel + Apple Silicon)"
-        if [ "$MACOS_MAJOR" -ge 11 ]; then
-            MAC_CFLAGS="-mmacos-version-min=11.0"
-        else
-            MAC_CFLAGS="-mmacos-version-min=10.15"
-        fi
+        MAC_CFLAGS="-mmacos-version-min=14.4"
         MAC_CFLAGS_X86_64="-march=x86-64-v2 -mtune=intel"
         MAC_CFLAGS_ARM64="-march=armv8.4-a+crypto -mtune=apple-a14"
         echo "  Intel optimizations: $MAC_CFLAGS_X86_64"
@@ -728,12 +853,8 @@ setup_macos_flags() {
             echo "  Optimizing for Intel x86_64"
             MAC_CFLAGS="-march=x86-64-v2 -mtune=intel"
         fi
-        
-        if [ "$MACOS_MAJOR" -ge 11 ]; then
-            MAC_CFLAGS="$MAC_CFLAGS -mmacos-version-min=11.0"
-        else
-            MAC_CFLAGS="$MAC_CFLAGS -mmacos-version-min=10.15"
-        fi
+
+        MAC_CFLAGS="$MAC_CFLAGS -mmacos-version-min=14.4"
     fi
     
     export MAC_CFLAGS MAC_CFLAGS_X86_64 MAC_CFLAGS_ARM64
@@ -820,8 +941,8 @@ get_icu_version_for_qt() {
     qt_ver="${1:-$QT_VERSION}"
     
     case "$qt_ver" in
-        6.9.3)
-            echo "76.1"
+        6.9.3|6.11.0|6.11.1|6.11.2)
+            echo "73.2"
             ;;
         *)
             echo "Unknown Qt version $qt_ver" >&2

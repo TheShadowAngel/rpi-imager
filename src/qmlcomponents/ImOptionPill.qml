@@ -3,6 +3,8 @@
  * Copyright (C) 2025 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -25,11 +27,24 @@ Item {
     property alias focusItem: sw
     // Expose the help link for tab navigation (when visible)
     property alias helpLinkItem: helpText
+
+    // Opening the help link, in one place. The pointer, the three keyboard
+    // routes and the accessibility press action all arrive here, so no route
+    // can quietly drift from the others or be left off a new one. A test
+    // shadows this method to see which routes arrive, rather than launching a
+    // browser on the machine running the suite.
+    function openHelpLink() {
+        if (ImageWriterSingleton) {
+            ImageWriterSingleton.openUrl(pill.helpUrl)
+        } else {
+            Qt.openUrlExternally(pill.helpUrl)
+        }
+    }
     
     // Single source of truth for label font (used by both label and TextMetrics)
     readonly property font labelFont: Qt.font({
         family: Style.fontFamilyBold,
-        pixelSize: Style.fontSizeFormLabel,
+        pointSize: Style.fontSizeFormLabel,
         bold: true
     })
     
@@ -37,18 +52,6 @@ Item {
     // This is independent of Layout.fillWidth constraints
     readonly property real naturalWidth: labelMetrics.width + sw.implicitWidth + Style.spacingMedium * 2 + Style.cardPadding
 
-    // Access imageWriter from parent context
-    property var imageWriter: {
-        var item = parent;
-        while (item) {
-            if (item.imageWriter !== undefined) {
-                return item.imageWriter;
-            }
-            item = item.parent;
-        }
-        return null;
-    }
-    
     // Measure label text independently for naturalWidth
     TextMetrics {
         id: labelMetrics
@@ -91,12 +94,15 @@ Item {
             // Optional help link under the label
             Text {
                 id: helpText
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
-                visible: pill.helpLabel !== "" && pill.helpUrl !== ""
+                // See ImOptionButton: a url property is a JS object in Qt 6,
+                // so a strict comparison against "" is always true.
+                visible: pill.helpLabel !== "" && String(pill.helpUrl) !== ""
                 text: pill.helpLabel
                 font.family: Style.fontFamily
-                font.pixelSize: Style.fontSizeDescription
+                font.pointSize: Style.fontSizeDescription
                 color: helpText.activeFocus ? Style.raspberryRed : Style.buttonForegroundColor
                 font.underline: helpHover.hovered || helpText.activeFocus
                 
@@ -111,13 +117,7 @@ Item {
                 
                 TapHandler {
                     cursorShape: Qt.PointingHandCursor
-                    onTapped: {
-                        if (pill.imageWriter) {
-                            pill.imageWriter.openUrl(pill.helpUrl)
-                        } else {
-                            Qt.openUrlExternally(pill.helpUrl)
-                        }
-                    }
+                    onTapped: { pill.openHelpLink() }
                 }
                 HoverHandler {
                     id: helpHover
@@ -126,35 +126,11 @@ Item {
                 }
                 
                 // Keyboard activation
-                Keys.onEnterPressed: {
-                    if (pill.imageWriter) {
-                        pill.imageWriter.openUrl(pill.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(pill.helpUrl)
-                    }
-                }
-                Keys.onReturnPressed: {
-                    if (pill.imageWriter) {
-                        pill.imageWriter.openUrl(pill.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(pill.helpUrl)
-                    }
-                }
-                Keys.onSpacePressed: {
-                    if (pill.imageWriter) {
-                        pill.imageWriter.openUrl(pill.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(pill.helpUrl)
-                    }
-                }
+                Keys.onEnterPressed: { pill.openHelpLink() }
+                Keys.onReturnPressed: { pill.openHelpLink() }
+                Keys.onSpacePressed: { pill.openHelpLink() }
                 
-                Accessible.onPressAction: {
-                    if (pill.imageWriter) {
-                        pill.imageWriter.openUrl(pill.helpUrl)
-                    } else {
-                        Qt.openUrlExternally(pill.helpUrl)
-                    }
-                }
+                Accessible.onPressAction: { pill.openHelpLink() }
             }
         }
 
@@ -168,22 +144,11 @@ Item {
             Material.accent: sw.activeFocus ? Style.raspberryRed : Style.formControlActiveColor
             checked: pill.checked
             activeFocusOnTab: true
-            
-            // Access imageWriter from parent context
-            property var imageWriter: {
-                var item = parent;
-                while (item) {
-                    if (item.imageWriter !== undefined) {
-                        return item.imageWriter;
-                    }
-                    item = item.parent;
-                }
-                return null;
-            }
+            focusPolicy: Qt.TabFocus
             
             // Custom rectangular indicator for embedded mode to avoid circular rendering artifacts
             Component.onCompleted: {
-                if (sw.imageWriter && sw.imageWriter.isEmbeddedMode()) {
+                if (ImageWriterSingleton && ImageWriterSingleton.isEmbeddedMode()) {
                     sw.indicator = squareIndicatorComponent.createObject(sw)
                 }
             }
@@ -209,7 +174,7 @@ Item {
                         border.color: sw.checked ? Style.formControlActiveColor : "#bdbebf"
                         
                         Behavior on x {
-                            NumberAnimation { duration: 100 }
+                            NumberAnimation { duration: PlatformHelper.prefersReducedMotion ? 0 : 100 }
                         }
                     }
                 }
@@ -231,7 +196,7 @@ Item {
             Accessible.description: ""
             Accessible.checkable: true
             Accessible.checked: pill.checked
-            Accessible.onToggleAction: toggle()
+            Accessible.onToggleAction: pill.activate()
             
             onToggled: {
                 pill.checked = checked
@@ -240,13 +205,22 @@ Item {
             
             // Focus styling handled by Material.accent color change only
 
-            Keys.onReturnPressed: toggle()
-            Keys.onEnterPressed: toggle()
+            // Not toggle(): it moves the switch without emitting toggled(),
+            // so the step is never told and pill.checked stays behind what
+            // is drawn. See ImCheckBox for the same mistake and its cost.
+            Keys.onReturnPressed: pill.activate()
+            Keys.onEnterPressed: pill.activate()
         }
 
     }
 
     function forceActiveFocus() { sw.forceActiveFocus() }
-}
 
+    // Flip the pill the way a click does: sw.checked is bound to this, so the
+    // switch follows, and the step hears about it.
+    function activate() {
+        pill.checked = !pill.checked
+        pill.toggled(pill.checked)
+    }
+}
 

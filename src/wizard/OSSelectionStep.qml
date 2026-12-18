@@ -3,10 +3,12 @@
  * Copyright (C) 2020 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Dialogs
+import QtQuick.Window
 import QtCore
 import "../qmlcomponents"
 
@@ -15,18 +17,33 @@ import RpiImager
 WizardStepBase {
     id: root
     
-    required property ImageWriter imageWriter
-    required property var wizardContainer
-    
-    readonly property HWListModel hwmodel: imageWriter.getHWList()
-    readonly property OSListModel osmodel: imageWriter.getOSList()
+    readonly property HWListModel hwmodel: ImageWriterSingleton.getHWList()
+    readonly property OSListModel osmodel: ImageWriterSingleton.getOSList()
     
     title: qsTr("Choose operating system")
     subtitle: qsTr("Select an operating system to install on your Raspberry Pi")
     showNextButton: true
-    // Disable Next until a concrete OS has been selected
-    nextButtonEnabled: oslist.currentIndex !== -1 && wizardContainer.selectedOsName.length > 0
-    
+    // The container holds the choice, so Next means the same thing however
+    // this step was arrived at.
+    nextButtonEnabled: !!wizardContainer && wizardContainer.selectedOsName.length > 0
+
+    readonly property var osCapabilities: [
+        "customizationSupported", "piConnectAvailable", "secureBootAvailable",
+        "passwordlessSudoAvailable", "userRequired", "eulaRequired",
+        "ccRpiAvailable", "ifAndFeaturesAvailable"
+    ]
+
+    // The one place a choice of OS is recorded. A capability not named is
+    // off, so nothing is inherited from the image chosen before.
+    function recordOsChoice(id, name, capabilities) {
+        var c = root.wizardContainer
+        c.selectedOsId = id
+        c.selectedOsName = name
+        for (var i = 0; i < osCapabilities.length; i++)
+            c[osCapabilities[i]] = capabilities[osCapabilities[i]] === true
+        c.eulaAccepted = false
+    }
+
     property alias oslist: oslist
     property alias osswipeview: osswipeview
     property string categorySelected: ""
@@ -34,13 +51,19 @@ WizardStepBase {
     // Track if a custom local image has been chosen in this step
     property bool customSelected: false
     property real customSelectedSize: 0
-    
+
+    // Nothing in the embedded build mounts a drive when it is plugged in,
+    // so the image picker mounts what it finds and opens there. Both are
+    // here, not inline, so a test can drive this without mounting anything.
+    property bool mountsUsbImages: ImageWriterSingleton.isEmbeddedMode()
+    function mountUsbImages() { return ImageWriterSingleton.mountUsbImageFolder() }
+
     // Property to trigger cache status re-evaluation when cache changes
     property int cacheStatusVersion: 0
     
     // Connect to cache status changes
     Connections {
-        target: imageWriter
+        target: ImageWriterSingleton
         function onCacheStatusChanged() {
             // Save scroll position before updating cache status (which causes all delegates to re-evaluate)
             var savedContentY = oslist.contentY
@@ -115,9 +138,15 @@ WizardStepBase {
 
         // Register the OS list for keyboard navigation
         root.registerFocusGroup("os_list", function(){
+            var items = []
+            // The banner's Retry is the only control offered when the fetch
+            // failed, and it sat outside the ring entirely.
+            if (offlineBanner.visible)
+                items.push(retryButton)
             // Only include the currently active list view
             var currentPage = osswipeview.itemAt(osswipeview.currentIndex)
-            return currentPage ? [currentPage] : [oslist]
+            items.push(currentPage ? currentPage : oslist)
+            return items
         }, 0)
 
         // Initial focus will automatically go to title, then subtitle, then first control (handled by WizardStepBase)
@@ -125,7 +154,7 @@ WizardStepBase {
     }
 
     Connections {
-        target: imageWriter
+        target: ImageWriterSingleton
         function onOsListPrepared() {
             // If we were showing offline state and now have data, force full reload
             // (softRefresh only updates existing rows, doesn't add new ones)
@@ -160,26 +189,29 @@ WizardStepBase {
             }
         }
         // Handle native file selection for "Use custom"
-        function onFileSelected(fileUrl) {
+        function onFileSelected(fileUrl, purpose) {
+            // The dialog is shared and its result is broadcast, so a
+            // selection made for something else -- the custom repository
+            // file, chosen from the options dialog while this step is the
+            // one on screen -- is not a custom image. Taking it as one
+            // replaced the chosen OS with a repository json file and threw
+            // away the user's staged customisation with it.
+            if (purpose !== "customImage")
+                return
             // Ensure ImageWriter src is set to the chosen file explicitly
-            imageWriter.setSrc(fileUrl)
-            // Update selected OS name to the chosen file name
-            root.wizardContainer.selectedOsName = imageWriter.srcFileName()
-            root.wizardContainer.customizationSupported = imageWriter.imageSupportsCustomization()
-            // For custom images, customization is not supported; clear any staged flags
-            if (!root.wizardContainer.customizationSupported) {
-                root.wizardContainer.hostnameConfigured = false
-                root.wizardContainer.localeConfigured = false
-                root.wizardContainer.userConfigured = false
-                root.wizardContainer.wifiConfigured = false
-                root.wizardContainer.sshEnabled = false
-                root.wizardContainer.piConnectEnabled = false
-                root.wizardContainer.piConnectAvailable = false
-                root.wizardContainer.secureBootAvailable = imageWriter.isSecureBootForcedByCliFlag()
-            }
+            ImageWriterSingleton.setSrc(fileUrl)
+            // OS swapped — drop any stale org-minted auth key so it
+            // doesn't end up baked into the new image.
+            if (typeof ImageWriterSingleton.discardOrgMintedConnectToken === "function")
+                ImageWriterSingleton.discardOrgMintedConnectToken()
+            root.recordOsChoice(String(fileUrl), ImageWriterSingleton.srcFileName(), {
+                customizationSupported: ImageWriterSingleton.imageSupportsCustomization(),
+                userRequired: ImageWriterSingleton.imageRequiresUser(),
+                eulaRequired: ImageWriterSingleton.imageRequiresEula(),
+                secureBootAvailable: ImageWriterSingleton.isSecureBootForcedByCliFlag() || ImageWriterSingleton.getDebugForceSecureBoot()
+            })
             root.customSelected = true
-            root.customSelectedSize = imageWriter.getSelectedSourceSize()
-            root.nextButtonEnabled = true
+            root.customSelectedSize = ImageWriterSingleton.getSelectedSourceSize()
             
             // Scroll back to the "Use custom" option so user can see their selection
             Qt.callLater(function() {
@@ -203,12 +235,11 @@ WizardStepBase {
     property alias customImageFileDialog: customImageFileDialog
     ImFileDialog {
         id: customImageFileDialog
-        imageWriter: root.imageWriter
         parent: root.wizardContainer && root.wizardContainer.overlayRootRef ? root.wizardContainer.overlayRootRef : (root.Window.window ? root.Window.window.overlayRootItem : null)
         anchors.centerIn: parent
         nameFilters: CommonStrings.imageFiltersList
         onAccepted: {
-            imageWriter.acceptCustomImageFromQml(selectedFile)
+            ImageWriterSingleton.acceptCustomImageFromQml(selectedFile)
         }
         onRejected: {
             // No-op; user cancelled
@@ -234,7 +265,7 @@ WizardStepBase {
     }
     
     // Track whether OS list is unavailable (no data loaded)
-    readonly property bool osListUnavailable: imageWriter.isOsListUnavailable
+    readonly property bool osListUnavailable: ImageWriterSingleton.isOsListUnavailable
     
     // Content
     content: [
@@ -245,9 +276,13 @@ WizardStepBase {
         // Offline banner (shown when OS list fetch failed)
         Rectangle {
             id: offlineBanner
+            objectName: "osListOfflineBanner"
             Layout.fillWidth: true
             Layout.preferredHeight: visible ? bannerContent.implicitHeight + Style.spacingMedium * 2 : 0
             visible: root.osListUnavailable
+            // The ring is composed once and asked again only when something
+            // says so. Appearing or going is exactly such a moment.
+            onVisibleChanged: root.rebuildFocusOrder()
             color: Style.titleBackgroundColor
             
             RowLayout {
@@ -261,14 +296,14 @@ WizardStepBase {
                 
                 Text {
                     text: "⚠"
-                    font.pixelSize: Style.fontSizeFormLabel
+                    font.pointSize: Style.fontSizeFormLabel
                     color: Style.formLabelColor
                     Accessible.ignored: true
                 }
                 
                 Text {
                     text: qsTr("Unable to download OS list. You can still use a local image file.")
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamily
                     color: Style.formLabelColor
                     Layout.fillWidth: true
@@ -279,10 +314,11 @@ WizardStepBase {
                 
                 ImButton {
                     id: retryButton
+                    objectName: "osListRetryButton"
                     text: qsTr("Retry")
                     accessibleDescription: qsTr("Retry downloading the OS list")
                     onClicked: {
-                        imageWriter.beginOSListFetch()
+                        ImageWriterSingleton.beginOSListFetch()
                     }
                 }
             }
@@ -296,6 +332,7 @@ WizardStepBase {
             // OS SwipeView for navigation between categories
             SwipeView {
                 id: osswipeview
+                objectName: "osCategorySwipeView"
                 anchors.fill: parent
                 interactive: false
                 clip: true
@@ -317,7 +354,14 @@ WizardStepBase {
                     
                     // Main OS list
                     OSSelectionListView {
+                        // Population changes here are navigation, not
+                        // arrival: descending into a category replaces the
+                        // rows. "A device was connected" would be wrong, and
+                        // the swipe view already moves focus, which is what
+                        // announces the new list.
+                        announcePopulationChanges: false
                         id: oslist
+                        objectName: "osList"
                         model: root.osmodel
                         delegate: osdelegate
                         accessibleName: {
@@ -332,7 +376,10 @@ WizardStepBase {
                                 name += ". " + qsTr("%1 operating systems").arg(count)
                             }
                             
-                            name += ". " + qsTr("Use arrow keys to navigate, Enter or Space to select")
+                            // The sublist says how to come back out of a
+                            // category; this said nothing about how to get
+                            // into one, though Right does it here.
+                            name += ". " + qsTr("Use arrow keys to navigate, Enter or Space to select, Right arrow to open a category, Control and Enter to open the entry's web page")
                             return name
                         }
                         accessibleDescription: ""
@@ -342,6 +389,11 @@ WizardStepBase {
                         
                         onRightPressed: function(index, item, modelData) {
                             root.handleOSNavigation(modelData)
+                        }
+
+                        onWebPressed: function(index, item) {
+                            if (item && typeof item.openWebsite === "function")
+                                item.openWebsite()
                         }
                         
                         Component.onCompleted: {
@@ -374,6 +426,33 @@ WizardStepBase {
             required property QtObject model
             required property double image_download_size
             required property var devices
+            // Both come off the repository and both were carried this far and
+            // drawn by nothing: the tooltip below, and the link at the end of
+            // the row, are where they arrive.
+            required property string website
+            required property string tooltip
+
+            // The address is repository text, and opening one hands it to the
+            // desktop, where a scheme the browser does not own reaches some
+            // other handler entirely. Only a page is offered, and an entry
+            // naming anything else shows no link at all rather than a link
+            // that refuses.
+            readonly property bool websiteOpenable:
+                typeof(delegateItem.website) === "string"
+                && /^https?:\/\/./i.test(delegateItem.website)
+
+            // Opening the page, in one place. The pointer and the
+            // accessibility press action both arrive here, so neither can
+            // drift from the other, and a test can shadow it rather than
+            // launching a browser on the machine running the suite.
+            function openWebsite() {
+                if (!delegateItem.websiteOpenable)
+                    return
+                if (ImageWriterSingleton)
+                    ImageWriterSingleton.openUrl(delegateItem.website)
+                else
+                    Qt.openUrlExternally(delegateItem.website)
+            }
             
             // Get reference to the containing ListView
             // IMPORTANT: Cache ListView.view in a property for reliable access.
@@ -391,7 +470,21 @@ WizardStepBase {
             Accessible.name: delegateItem.name + ". " + delegateItem.description + (delegateItem.release_date !== "" ? ". " + qsTr("Released: %1").arg(delegateItem.release_date) : "")
             Accessible.focusable: true
             Accessible.ignored: false
-            
+            Accessible.selectable: true
+            // The chosen OS, not the highlight the arrow keys move.
+            Accessible.selected: !!root.wizardContainer && delegateItem.name !== ""
+                                 && root.wizardContainer.selectedOsName === delegateItem.name
+            // Switch access and voice control select by action, not by key.
+            // As a click: selects without advancing, unlike Return.
+            Accessible.onPressAction: delegateItem.activate()
+
+            function activate() {
+                if (delegateItem.parentListView) {
+                    delegateItem.parentListView.currentSelectionIsFromMouse = true
+                    delegateItem.parentListView.itemSelected(delegateItem.index, delegateItem)
+                }
+            }
+
             Rectangle {
                 id: osbgrect
                 anchors.left: parent.left
@@ -400,11 +493,12 @@ WizardStepBase {
                 anchors.bottom: parent.bottom
                 // Delegate highlighting: Works together with ListView's built-in highlight system
                 // DO NOT disable ListView's highlight - both systems work in harmony
-                color: (parentListView && parentListView.currentIndex === index) ? Style.listViewHighlightColor :
+                color: (delegateItem.parentListView && delegateItem.parentListView.currentIndex === delegateItem.index) ? Style.listViewHighlightColor :
                        (osMouseArea.containsMouse ? Style.listViewHoverRowBackgroundColor : Style.listViewRowBackgroundColor)
                 radius: 0
-                anchors.rightMargin: (
-                    (parentListView && parentListView.contentHeight > parentListView.height) ? Style.scrollBarWidth : 0)
+                // Unconditional: SelectionListView.qml records why the
+                // conditional form fed back into the layout.
+                anchors.rightMargin: Style.scrollBarWidth
                 Accessible.ignored: true
                 
                 MouseArea {
@@ -415,28 +509,30 @@ WizardStepBase {
                     cursorShape: Qt.PointingHandCursor
                     
                     onPressed: {
-                        if (parentListView) {
-                            if (!parentListView.activeFocus) {
-                                parentListView.forceActiveFocus()
+                        if (delegateItem.parentListView) {
+                            if (!delegateItem.parentListView.activeFocus) {
+                                delegateItem.parentListView.forceActiveFocus()
                             }
                         }
                     }
 
-                    onClicked: {
-                        // Trigger the itemSelected signal to handle selection with scroll preservation
-                        if (parentListView) {
-                            // Set flag to indicate this is a mouse click
-                            parentListView.currentSelectionIsFromMouse = true
-                            parentListView.itemSelected(index, delegateItem)
-                        }
-                    }
+                    onClicked: delegateItem.activate()
                     
                     onDoubleClicked: {
                         // Double-click acts like pressing Return - select and advance
-                        if (parentListView) {
-                            parentListView.itemDoubleClicked(index, delegateItem)
+                        if (delegateItem.parentListView) {
+                            delegateItem.parentListView.itemDoubleClicked(delegateItem.index, delegateItem)
                         }
                     }
+
+                    // What the repository wrote about this entry, shown where
+                    // it costs no room: on the row, on hover, only when there
+                    // is one.
+                    ToolTip.visible: osMouseArea.containsMouse
+                                     && typeof(delegateItem.tooltip) === "string"
+                                     && delegateItem.tooltip.length > 0
+                    ToolTip.text: CommonStrings.plainText(delegateItem.tooltip)
+                    ToolTip.delay: 600
                 }
                 
                 RowLayout {
@@ -479,7 +575,8 @@ WizardStepBase {
                         
                         Text {
                             text: delegateItem.name
-                            font.pixelSize: Style.fontSizeFormLabel
+                            textFormat: Text.PlainText
+                            font.pointSize: Style.fontSizeFormLabel
                             font.family: Style.fontFamilyBold
                             font.bold: true
                             color: Style.formLabelColor
@@ -489,7 +586,8 @@ WizardStepBase {
                         
                         Text {
                             text: delegateItem.description
-                            font.pixelSize: Style.fontSizeDescription
+                            textFormat: Text.PlainText
+                            font.pointSize: Style.fontSizeDescription
                             font.family: Style.fontFamily
                             color: Style.textDescriptionColor
                             Layout.fillWidth: true
@@ -498,10 +596,11 @@ WizardStepBase {
                         }
                         // Cache/local/online status line
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             elide: Text.ElideRight
                             color: Style.textMetadataColor
-                            font.pixelSize: Style.fontSizeSmall
+                            font.pointSize: Style.fontSizeSmall
                             font.family: Style.fontFamily
                             // Hide for custom until a file is chosen; otherwise show status
                             visible: (typeof(delegateItem.url) === "string" && delegateItem.url !== "internal://custom" && delegateItem.url !== "internal://format")
@@ -510,27 +609,84 @@ WizardStepBase {
                                 (typeof(delegateItem.url) === "string" && delegateItem.url === "internal://custom")
                                 ? (function(){
                                     var sz = root.customSelected ? root.customSelectedSize : 0;
-                                    return sz > 0 ? qsTr("Local - %1").arg(imageWriter.formatSize(sz)) : "";
+                                    return sz > 0 ? qsTr("Local - %1").arg(ImageWriterSingleton.formatSize(sz)) : "";
                                   })()
                                 : (!delegateItem.url ? "" :
                                   ((typeof(delegateItem.extract_sha256) !== "undefined" && 
                                     root.cacheStatusVersion >= 0 && // Force re-evaluation when cache status changes
-                                    imageWriter.isCached(delegateItem.url, delegateItem.extract_sha256))
+                                    ImageWriterSingleton.isCached(delegateItem.url, delegateItem.extract_sha256))
                                     ? qsTr("Cached on your computer")
                                     : (delegateItem.url.startsWith("file://")
                                        ? qsTr("Local file")
-                                       : qsTr("Online - %1 download").arg(imageWriter.formatSize(delegateItem.image_download_size)))))
+                                       // No figure when there is none to
+                                       // give. A repository that declares an
+                                       // unusable size leaves nought here,
+                                       // and "Online - 0 B download" states
+                                       // something untrue -- the local
+                                       // branch above already omits an
+                                       // unknown size rather than assert one.
+                                       : (delegateItem.image_download_size > 0
+                                          ? qsTr("Online - %1 download").arg(ImageWriterSingleton.formatSize(delegateItem.image_download_size))
+                                          : qsTr("Online")))))
                             Accessible.ignored: true
                         }
                         
                         Text {
+                            textFormat: Text.PlainText
                             text: delegateItem.release_date !== "" ? qsTr("Released: %1").arg(delegateItem.release_date) : ""
-                            font.pixelSize: Style.fontSizeSmall
+                            font.pointSize: Style.fontSizeSmall
                             font.family: Style.fontFamily
                             color: Style.textMetadataColor
                             Layout.fillWidth: true
                             visible: delegateItem.release_date !== ""
                             Accessible.ignored: true
+                        }
+                    }
+
+                    // The entry's own page. Sixteen points at the end of the
+                    // row, and no room taken at all on the entries that have
+                    // no page -- which is most of them -- because an invisible
+                    // item is given no space by the layout.
+                    Image {
+                        id: websiteLink
+                        objectName: "osWebsiteLink"
+                        source: "../icons/ic_info_16px.png"
+                        visible: delegateItem.websiteOpenable
+                        opacity: websiteMouseArea.containsMouse ? 1.0 : 0.55
+                        Layout.preferredWidth: 16
+                        Layout.preferredHeight: 16
+                        Layout.alignment: Qt.AlignVCenter
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        mipmap: true
+                        sourceSize: Qt.size(Math.round(16 * Screen.devicePixelRatio),
+                                            Math.round(16 * Screen.devicePixelRatio))
+
+                        // Announced and pressable, so it is not mouse-only for
+                        // anyone driving this with an assistive technology.
+                        Accessible.role: Accessible.Button
+                        Accessible.name: qsTr("About %1").arg(delegateItem.name)
+                        Accessible.description: qsTr("Open this operating system's web page in your browser")
+                        Accessible.ignored: !visible
+                        Accessible.onPressAction: delegateItem.openWebsite()
+
+                        MouseArea {
+                            id: websiteMouseArea
+                            anchors.fill: parent
+                            anchors.margins: -4     // easier to hit than 16 points
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            // Consumed here: clicking the link is not choosing
+                            // the operating system, and the row beneath would
+                            // otherwise select on the same press.
+                            onClicked: function (mouse) {
+                                mouse.accepted = true
+                                delegateItem.openWebsite()
+                            }
+                            ToolTip.visible: containsMouse
+                            ToolTip.text: qsTr("Open %1's web page")
+                                              .arg(CommonStrings.plainText(delegateItem.name))
+                            ToolTip.delay: 400
                         }
                     }
                 }
@@ -543,7 +699,14 @@ WizardStepBase {
         id: suboslist
         
         OSSelectionListView {
+            // Population changes here are navigation, not
+            // arrival: descending into a category replaces the
+            // rows. "A device was connected" would be wrong, and
+            // the swipe view already moves focus, which is what
+            // announces the new list.
+            announcePopulationChanges: false
             id: sublistview
+            objectName: "osSublistView"
             model: ListModel {
                 id: sublistModel
                 
@@ -558,7 +721,15 @@ WizardStepBase {
                             if (parent) {
                                 parent.forceActiveFocus()
                                 Qt.callLater(function() {
-                                    sublistview.forceActiveFocus()
+                                    // Checked again: two deferred hops
+                                    // separate this from the count change,
+                                    // and navigating away in between tears
+                                    // the view down. A reference to a
+                                    // destroyed object reads as null, so
+                                    // the outer guard says nothing about
+                                    // whether it is still here now.
+                                    if (sublistview)
+                                        sublistview.forceActiveFocus()
                                 })
                             }
                         })
@@ -579,7 +750,7 @@ WizardStepBase {
                     name += ". " + qsTr("%1 operating systems").arg(osCount)
                 }
                 
-                name += ". " + qsTr("Use arrow keys to navigate, Enter or Space to select, Left arrow to go back")
+                name += ". " + qsTr("Use arrow keys to navigate, Enter or Space to select, Left arrow to go back, Control and Enter to open the entry's web page")
                 return name
             }
             accessibleDescription: ""
@@ -590,7 +761,12 @@ WizardStepBase {
             onRightPressed: function(index, item, modelData) {
                 root.handleOSNavigation(modelData)
             }
-            
+
+            onWebPressed: function(index, item) {
+                if (item && typeof item.openWebsite === "function")
+                    item.openWebsite()
+            }
+
             onLeftPressed: {
                 console.log("Sublist onLeftPressed handler called")
                 root.handleBackNavigation()
@@ -612,6 +788,7 @@ WizardStepBase {
                     description: qsTr("Go back to main menu"),
                     tooltip: "",
                     website: "",
+                    eula_url: "",
                     init_format: "",
                     capabilities: "",
                     devices: []
@@ -663,24 +840,33 @@ WizardStepBase {
                 // Use custom: open native file selector if available, otherwise fall back to QML FileDialog
                 // Don't clear selectedOsName or customSelected here - only update them when user actually selects a file
                 // Changing these properties causes delegate height changes and scroll position resets
-                root.nextButtonEnabled = false
-                if (imageWriter.nativeFileDialogAvailable()) {
+                if (ImageWriterSingleton.nativeFileDialogAvailable()) {
                     // Defer opening the native dialog until after the current event completes
                     Qt.callLater(function() {
-                        imageWriter.openFileDialog(
+                        ImageWriterSingleton.openFileDialog(
                             qsTr("Select image"),
-                            CommonStrings.imageFiltersString)
+                            CommonStrings.imageFiltersString,
+                            "customImage")
                     })
                 } else if (root.hasOwnProperty("customImageFileDialog")) {
                     // Ensure reasonable defaults
                     customImageFileDialog.dialogTitle = qsTr("Select image")
                     customImageFileDialog.nameFilters = CommonStrings.imageFiltersList
-                    // Default to Downloads folder
-                    var dl = StandardPaths.writableLocation(StandardPaths.DownloadLocation)
-                    if (dl && dl.length > 0) {
-                        var furl = (Qt.platform.os === "windows") ? ("file:///" + dl) : ("file://" + dl)
-                        customImageFileDialog.currentFolder = furl
-                        customImageFileDialog.folder = furl
+                    var start
+                    if (root.mountsUsbImages) {
+                        start = root.mountUsbImages()
+                        // Empty when no drive mounted; the user has been told why.
+                        if (!start)
+                            return
+                        customImageFileDialog.removableDrivesFolder = start
+                    } else {
+                        // writableLocation() already returns a platform-correct
+                        // file:// URL, so use it directly.
+                        start = String(StandardPaths.writableLocation(StandardPaths.DownloadLocation))
+                    }
+                    if (start.length > 0) {
+                        customImageFileDialog.currentFolder = start
+                        customImageFileDialog.folder = start
                     }
                     customImageFileDialog.open()
                 } else {
@@ -688,7 +874,7 @@ WizardStepBase {
                 }
             } else if (typeof(model.url) === "string" && model.url === "internal://format") {
                 // Erase/format flow
-                imageWriter.setSrc(
+                ImageWriterSingleton.setSrc(
                     model.url,
                     model.image_download_size,
                     model.extract_size,
@@ -698,21 +884,25 @@ WizardStepBase {
                     model.name,
                     typeof(model.init_format) != "undefined" ? model.init_format : ""
                 )
-                imageWriter.setSWCapabilitiesList("[]")
+                ImageWriterSingleton.setSWCapabilitiesList("[]")
 
-                root.wizardContainer.selectedOsName = model.name
-                root.wizardContainer.customizationSupported = imageWriter.imageSupportsCustomization()
-                root.wizardContainer.piConnectAvailable = false
-                root.wizardContainer.secureBootAvailable = imageWriter.isSecureBootForcedByCliFlag()
-                root.wizardContainer.ccRpiAvailable = false
-                root.wizardContainer.ifAndFeaturesAvailable = false
-                root.nextButtonEnabled = true
+                root.recordOsChoice(model.url, model.name, {
+                    customizationSupported: ImageWriterSingleton.imageSupportsCustomization(),
+                    secureBootAvailable: ImageWriterSingleton.isSecureBootForcedByCliFlag() || ImageWriterSingleton.getDebugForceSecureBoot()
+                })
                 if (fromMouse) {
                     Qt.callLater(function() { _highlightMatchingEntryInCurrentView(model) })
                 }
+            } else if (typeof(model.url) !== "string" || model.url === "") {
+                // An entry with no url is not something to select. setSrc()
+                // takes a QUrl, and handing it undefined throws part-way
+                // through this branch: the source is never set, but neither
+                // is the name or the next button, so the wizard is left
+                // describing a selection it does not hold.
+                console.warn("OSSelectionStep: entry has no url, ignoring")
             } else {
                 // Normal OS selection
-                imageWriter.setSrc(
+                ImageWriterSingleton.setSrc(
                     model.url,
                     model.image_download_size,
                     model.extract_size,
@@ -721,52 +911,70 @@ WizardStepBase {
                     categorySelected,
                     model.name,
                     typeof(model.init_format) != "undefined" ? model.init_format : "",
-                    typeof(model.release_date) != "undefined" ? model.release_date : ""
+                    typeof(model.release_date) != "undefined" ? model.release_date : "",
+                    typeof(model.bmap_url) != "undefined" ? model.bmap_url : ""
                 )
-                imageWriter.setSWCapabilitiesList(model.capabilities)
+                ImageWriterSingleton.setSWCapabilitiesList(model.capabilities)
+                ImageWriterSingleton.setEulaUrl(typeof(model.eula_url) === "string" ? model.eula_url : "")
 
-                root.wizardContainer.selectedOsName = model.name
-                root.wizardContainer.customizationSupported = imageWriter.imageSupportsCustomization()
-                root.wizardContainer.piConnectAvailable = imageWriter.checkSWCapability("rpi_connect")
-                root.wizardContainer.secureBootAvailable = imageWriter.checkSWCapability("secure_boot") || imageWriter.isSecureBootForcedByCliFlag()
-                root.wizardContainer.ccRpiAvailable = imageWriter.imageSupportsCcRpi()
-                
-                // Check if any interface/feature capabilities are available (requires both HW and SW support)
-                if (root.wizardContainer.ccRpiAvailable) {
-                    var hasAnyIfFeatures = imageWriter.checkHWAndSWCapability("i2c") ||
-                                           imageWriter.checkHWAndSWCapability("spi") ||
-                                           imageWriter.checkHWAndSWCapability("onewire") ||
-                                           imageWriter.checkHWAndSWCapability("serial") ||
-                                           imageWriter.checkHWAndSWCapability("usb_otg")
-                    root.wizardContainer.ifAndFeaturesAvailable = hasAnyIfFeatures
-                } else {
-                    root.wizardContainer.ifAndFeaturesAvailable = false
-                }
-                
+                // Interfaces need both the board and the image, and an image
+                // that can apply them: cc_raspberry_pi, or rpi-preseed.
+                var interfaces = ImageWriterSingleton.imageSupportsInterfaceCustomisation() && (
+                    ImageWriterSingleton.checkHWAndSWCapability("i2c") ||
+                    ImageWriterSingleton.checkHWAndSWCapability("spi") ||
+                    ImageWriterSingleton.checkHWAndSWCapability("onewire") ||
+                    ImageWriterSingleton.checkHWAndSWCapability("serial") ||
+                    ImageWriterSingleton.checkHWAndSWCapability("usb_otg"))
+                root.recordOsChoice(model.url, model.name, {
+                    customizationSupported: ImageWriterSingleton.imageSupportsCustomization(),
+                    piConnectAvailable: ImageWriterSingleton.checkSWCapability("rpi_connect"),
+                    secureBootAvailable: ImageWriterSingleton.checkSWCapability("secure_boot") || ImageWriterSingleton.isSecureBootForcedByCliFlag() || ImageWriterSingleton.getDebugForceSecureBoot(),
+                    passwordlessSudoAvailable: ImageWriterSingleton.checkSWCapability("passwordless_sudo"),
+                    userRequired: ImageWriterSingleton.imageRequiresUser(),
+                    eulaRequired: ImageWriterSingleton.imageRequiresEula(),
+                    ccRpiAvailable: ImageWriterSingleton.imageSupportsCcRpi(),
+                    ifAndFeaturesAvailable: interfaces
+                })
+
                 // Clean up incompatible settings from customizationSettings based on OS capabilities
                 if (!root.wizardContainer.piConnectAvailable) {
                     delete root.wizardContainer.customizationSettings.piConnectEnabled
                     root.wizardContainer.piConnectEnabled = false
                 }
+                // Drop any auth key minted for the previously-selected
+                // OS — leaving a stale org credential bound to a fresh
+                // image is a leak we'd rather not ship.
+                if (typeof ImageWriterSingleton.discardOrgMintedConnectToken === "function")
+                    ImageWriterSingleton.discardOrgMintedConnectToken()
                 if (!root.wizardContainer.secureBootAvailable) {
                     delete root.wizardContainer.customizationSettings.secureBootEnabled
                     root.wizardContainer.secureBootEnabled = false
                 }
-                if (!root.wizardContainer.ccRpiAvailable) {
-                    delete root.wizardContainer.customizationSettings.enableI2C
-                    delete root.wizardContainer.customizationSettings.enableSPI
-                    delete root.wizardContainer.customizationSettings.enable1Wire
-                    delete root.wizardContainer.customizationSettings.enableSerial
-                    delete root.wizardContainer.customizationSettings.enableUsbGadget
-                    root.wizardContainer.ifI2cEnabled = false
-                    root.wizardContainer.ifSpiEnabled = false
-                    root.wizardContainer.if1WireEnabled = false
-                    root.wizardContainer.ifSerial = "Disabled"
-                    root.wizardContainer.featUsbGadgetEnabled = false
+                if (!root.wizardContainer.passwordlessSudoAvailable) {
+                    delete root.wizardContainer.customizationSettings.passwordlessSudo
                 }
+                // Interface/feature settings are capability-dependent and never
+                // persisted, but older versions may have saved them.  Scrub any
+                // stale values from persistent storage and from the runtime map
+                // so they cannot leak into an image that doesn't advertise the
+                // corresponding capability.
+                delete root.wizardContainer.customizationSettings.enableI2C
+                delete root.wizardContainer.customizationSettings.enableSPI
+                delete root.wizardContainer.customizationSettings.enable1Wire
+                delete root.wizardContainer.customizationSettings.enableSerial
+                delete root.wizardContainer.customizationSettings.enableUsbGadget
+                root.wizardContainer.ifI2cEnabled = false
+                root.wizardContainer.ifSpiEnabled = false
+                root.wizardContainer.if1WireEnabled = false
+                root.wizardContainer.ifSerial = "Disabled"
+                root.wizardContainer.featUsbGadgetEnabled = false
+                ImageWriterSingleton.removePersistedCustomisationSetting("enableI2C")
+                ImageWriterSingleton.removePersistedCustomisationSetting("enableSPI")
+                ImageWriterSingleton.removePersistedCustomisationSetting("enable1Wire")
+                ImageWriterSingleton.removePersistedCustomisationSetting("enableSerial")
+                ImageWriterSingleton.removePersistedCustomisationSetting("enableUsbGadget")
 
                 root.customSelected = false
-                root.nextButtonEnabled = true
                 if (fromMouse) {
                     Qt.callLater(function() { _highlightMatchingEntryInCurrentView(model) })
                 }
@@ -837,6 +1045,8 @@ WizardStepBase {
                 entry.icon = String(entry.icon || "")
                 entry.subitems_url = String(entry.subitems_url || "")
                 entry.website = String(entry.website || "")
+                entry.eula_url = String(entry.eula_url || "")
+                entry.tooltip = String(entry.tooltip || "")
 
                 if (typeof entry.capabilities === "string") {
                     // keep it
@@ -863,18 +1073,18 @@ WizardStepBase {
         var osSuccess = root.osmodel.reload()
         if (osSuccess && !modelLoaded) {
             modelLoaded = true
-            var o = JSON.parse(root.imageWriter.getFilteredOSlist())
+            var o = JSON.parse(ImageWriterSingleton.getFilteredOSlist())
             if ("imager" in o) {
                 var imager = o["imager"]
-                if (root.imageWriter.getBoolSetting("check_version") && "latest_version" in imager && "url" in imager) {
-                    if (!root.imageWriter.isEmbeddedMode() && root.imageWriter.isVersionNewer(imager["latest_version"])) {
+                if (ImageWriterSingleton.getBoolSetting("check_version") && "latest_version" in imager && "url" in imager) {
+                    if (!ImageWriterSingleton.isEmbeddedMode() && ImageWriterSingleton.isVersionNewer(imager["latest_version"])) {
                         root.updatePopupRequested(imager["url"], imager["latest_version"])
                     }
                 }
                 if ("default_os" in imager) {
                     selectNamedOS(imager["default_os"], root.osmodel)
                 }
-                if (root.imageWriter.isEmbeddedMode()) {
+                if (ImageWriterSingleton.isEmbeddedMode()) {
                     if ("embedded_default_os" in imager) {
                         selectNamedOS(imager["embedded_default_os"], root.osmodel)
                     }

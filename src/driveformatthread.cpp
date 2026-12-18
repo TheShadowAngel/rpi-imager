@@ -4,8 +4,7 @@
  */
 
 #include "driveformatthread.h"
-#include "dependencies/drivelist/src/drivelist.hpp"
-#include "dependencies/mountutils/src/mountutils.hpp"
+#include "drivelist/drivelist.h"
 #include "disk_formatter.h"
 #include "platformquirks.h"
 #include <QDebug>
@@ -91,9 +90,9 @@ void DriveFormatThread::run()
     // Use block device path for unmount (e.g., /dev/disk on macOS, not /dev/rdisk)
     QString unmountPath = PlatformQuirks::getEjectDevicePath(QString::fromLatin1(_device));
     qDebug() << "Unmounting:" << unmountPath;
-    MOUNTUTILS_RESULT unmountResult = unmount_disk(unmountPath.toUtf8().constData());
-    if (unmountResult != MOUNTUTILS_SUCCESS) {
-        qDebug() << "Unmount failed with result:" << unmountResult;
+    PlatformQuirks::DiskResult unmountResult = PlatformQuirks::unmountDisk(unmountPath);
+    if (unmountResult != PlatformQuirks::DiskResult::Success) {
+        qDebug() << "Unmount failed with result:" << static_cast<int>(unmountResult);
 #ifdef Q_OS_DARWIN
         emit error(tr("Failed to unmount disk '%1'. Please close any applications using the disk and try again.").arg(unmountPath));
 #else
@@ -141,7 +140,15 @@ QString DriveFormatThread::formatErrorToString(rpi_imager::FormatError error)
             return tr("Invalid parameters for formatting");
         case rpi_imager::FormatError::kInsufficientSpace:
             return tr("Insufficient space on device");
-        default:
-            return tr("Unknown formatting error");
+        case rpi_imager::FormatError::kCancelled:
+            // Reachable: disk_formatter maps FileError::kCancelled through to
+            // here. It used to fall into the default below and tell a user who
+            // had just pressed Cancel that something unknown had gone wrong.
+            return tr("Formatting cancelled");
     }
+
+    // Deliberately no `default:` in the switch above, so that -Wswitch flags a
+    // new FormatError nobody has written a message for -- which is how the
+    // cancelled case went unnoticed. Only reached for a value outside the enum.
+    return tr("Unknown formatting error");
 }

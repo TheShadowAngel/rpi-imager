@@ -20,6 +20,25 @@ ListView {
     property var isItemSelectableFunction: null  // Function(index) that returns true if item can be selected
     property string accessibleName: "Selection list"
     property string accessibleDescription: "Use arrow keys to navigate, Enter or Space to select"
+
+    // What the things in this list are called, for the announcements below.
+    // Singular and plural because "1 devices available" is worse than not
+    // saying it, and several languages need more than an -s.
+    property string itemNoun: qsTr("item")
+    property string itemNounPlural: qsTr("items")
+    // Set false for a list whose population never changes after loading, to
+    // keep it out of the accessibility tree entirely.
+    property bool announcePopulationChanges: true
+    // Whether the first time this list has contents is worth announcing.
+    //
+    // It depends on where the contents come from, which only the owner
+    // knows. A list filled in one go when a fetch lands is *loading*, and
+    // announcing that talks over the heading being read as the screen
+    // opens. A list backed by something live -- drives appearing and
+    // disappearing as they are plugged in -- has no such moment: the first
+    // card is the thing the user was waiting for, and staying quiet about
+    // it is the whole problem this exists to fix.
+    property bool announceFirstPopulation: false
     
     // Signals for selection actions
     signal itemSelected(int index, var item)
@@ -45,8 +64,14 @@ ListView {
     clip: true
     focus: true
     activeFocusOnTab: true
+    focusPolicy: Qt.TabFocus
     boundsBehavior: Flickable.StopAtBounds
     currentIndex: -1
+
+    // Disable kinetic flick scrolling when the OS prefers reduced motion
+    maximumFlickVelocity: PlatformHelper.prefersReducedMotion ? 0 : 2500
+    flickDeceleration: PlatformHelper.prefersReducedMotion ? 100000 : 1500
+    highlightMoveDuration: PlatformHelper.prefersReducedMotion ? 0 : -1
     
     // Keep delegates instantiated beyond the visible area to prevent
     // itemAtIndex() returning null during keyboard/accessibility navigation
@@ -64,7 +89,15 @@ ListView {
         color: root.activeFocus ? Style.listViewHighlightColor : Style.listViewRowBackgroundColor
         radius: 0
         anchors.fill: parent
-        anchors.rightMargin: (root.contentHeight > root.height ? Style.scrollBarWidth : 0)
+        // Reserved unconditionally. Making it conditional on the content
+        // overflowing fed back into the layout: reserving the width narrows
+        // the item, a narrower item can wrap its delegates taller, and that
+        // decides the condition again. It converges -- Qt logs no binding
+        // loop -- but two chaos seeds stalled inside the cascade, one for
+        // 2,563 seconds against about eight for its siblings. Ten pixels of
+        // list width is the price. The scroll bar itself still appears only
+        // when it is needed; it is the space that is always there.
+        anchors.rightMargin: Style.scrollBarWidth
     }
     highlightFollowsCurrentItem: true
     highlightRangeMode: ListView.ApplyRange
@@ -83,7 +116,7 @@ ListView {
             // Delay selection to allow VoiceOver to announce the list container first
             Qt.callLater(function() {
                 if (activeFocus && currentIndex === -1 && count > 0) {
-                    currentIndex = 0
+                    currentIndex = root.findNextSelectableIndex(-1, 1)
                 }
             })
         }
@@ -95,9 +128,90 @@ ListView {
             // Delay selection to allow VoiceOver to announce the list container first
             Qt.callLater(function() {
                 if (count > 0 && currentIndex === -1) {
-                    currentIndex = 0
+                    currentIndex = root.findNextSelectableIndex(-1, 1)
                 }
             })
+        }
+        root.announcePopulation()
+    }
+
+    // ── Telling a screen reader the list changed ──────────────────────
+    //
+    // A ListView announces nothing of its own when a row appears or
+    // disappears, and a changed Accessible.name on an element nobody is
+    // focused on is not read out. Every list in this application is
+    // populated by something the user is waiting for -- a network fetch, a
+    // card being plugged in -- and a sighted user simply watches it happen.
+
+    // What the alert below is currently saying. Empty when there is nothing
+    // to say, which keeps the node out of the tree.
+    property string populationAnnouncement: ""
+    // -1 until populated once: the first arrival is the list loading, not
+    // something that changed while the user was reading it.
+    property int lastKnownCount: -1
+
+    function announcePopulation() {
+        var now = count
+        var before = root.lastKnownCount
+
+        // A ListView emits this once while it is being built, before it has
+        // a model worth speaking of. Taking that as the starting population
+        // would spend the "first time" allowance on it and then announce the
+        // real arrival as though a device had been plugged in.
+        if (before < 0 && now === 0)
+            return
+
+        root.lastKnownCount = now
+
+        if (!announcePopulationChanges || now === before)
+            return
+
+        if (before < 0 && !announceFirstPopulation)
+            return
+
+        var noun = (now === 1) ? root.itemNoun : root.itemNounPlural
+        if (now > before) {
+            root.populationAnnouncement =
+                qsTr("A %1 was connected. %2 %3 available.").arg(root.itemNoun).arg(now).arg(noun)
+        } else if (now === 0) {
+            root.populationAnnouncement =
+                qsTr("A %1 was removed. None available.").arg(root.itemNoun)
+        } else {
+            root.populationAnnouncement =
+                qsTr("A %1 was removed. %2 %3 remaining.").arg(root.itemNoun).arg(now).arg(noun)
+        }
+    }
+
+    // Drawn but transparent, so it is in the accessibility tree without
+    // being on screen -- the same shape the storage step already uses for
+    // its hidden status text. An alert rather than a status, because it
+    // describes something that just happened.
+    Label {
+        id: populationAlert
+        textFormat: Text.PlainText
+        objectName: "populationAnnouncement"
+        anchors.fill: parent
+        opacity: 0
+        text: root.populationAnnouncement
+        Accessible.role: Accessible.AlertMessage
+        Accessible.name: text
+        Accessible.ignored: text.length === 0
+
+        // Re-assert the node so the alert is read again when the wording is
+        // the same but the event has happened twice -- two cards of the same
+        // kind removed in a row, say.
+        // Qualified through the id: textChanged carries a `text` argument, and
+        // the bare name would bind to that deprecated parameter injection.
+        onTextChanged: {
+            if (populationAlert.text.length > 0) {
+                Accessible.ignored = true
+                // Guarded: a deferred call outlives the view that scheduled
+                // it, and an id whose object has gone reads as null.
+                Qt.callLater(function() {
+                    if (populationAlert)
+                        populationAlert.Accessible.ignored = false
+                })
+            }
         }
     }
     
@@ -170,33 +284,34 @@ ListView {
         }
     }
     
+    function _activateCurrent(signalFn) {
+        // Nothing is preselected: highlight the first row, as Down does, rather than choose it
+        if (root.currentIndex === -1) {
+            root.currentIndex = root.findNextSelectableIndex(-1, 1)
+            return
+        }
+        if (!root.isItemSelectable(root.currentIndex))
+            return
+        var item = root.itemAtIndex(root.currentIndex)
+        signalFn(root.currentIndex, item)
+        root.handleKeyboardSelection(root.currentIndex, item)
+    }
+
     Keys.onSpacePressed: {
-        if (currentIndex !== -1) {
-            var item = itemAtIndex(currentIndex)
-            root.spacePressed(currentIndex, item)
-            root.handleKeyboardSelection(currentIndex, item)
-        }
+        root._activateCurrent(function(i, item) { root.spacePressed(i, item) })
     }
-    
+
     Keys.onEnterPressed: {
-        if (currentIndex !== -1) {
-            var item = itemAtIndex(currentIndex)
-            root.enterPressed(currentIndex, item)
-            root.handleKeyboardSelection(currentIndex, item)
-        }
+        root._activateCurrent(function(i, item) { root.enterPressed(i, item) })
     }
-    
+
     Keys.onReturnPressed: {
-        if (currentIndex !== -1) {
-            var item = itemAtIndex(currentIndex)
-            root.returnPressed(currentIndex, item)
-            root.handleKeyboardSelection(currentIndex, item)
-        }
+        root._activateCurrent(function(i, item) { root.returnPressed(i, item) })
     }
     
     // Accessibility support
     Accessible.onPressAction: {
-        if (currentIndex !== -1) {
+        if (currentIndex !== -1 && root.isItemSelectable(currentIndex)) {
             var item = itemAtIndex(currentIndex)
             root.itemSelected(currentIndex, item)
         }
@@ -208,20 +323,29 @@ ListView {
             return null
         }
         
-        // For QML ListModel (has get() method)
+        // A QML ListModel, or a C++ model that offers the same call --
+        // OSListModel does, because this is the only way its rows can be
+        // read without the delegate that draws them.
         if (typeof model.get === "function") {
             return model.get(index)
         }
         
-        // For QAbstractListModel (like OSListModel, HWListModel)
-        // Create a JavaScript object with all role data
+        // Otherwise assemble the row from its roles.
         var modelIndex = model.index(index, 0)
         if (!modelIndex || !modelIndex.valid) {
             return null
         }
         
+        // roleNames() is a plain virtual on QAbstractItemModel, so QML
+        // cannot call it unless the model declares it invokable. Say so
+        // rather than returning a shell object: callers check the fields
+        // they need by type, and an object holding none of them reads as a
+        // valid entry that happens to have no url.
+        if (!model.roleNames)
+            return null
+
         var data = {}
-        var roles = model.roleNames ? model.roleNames() : {}
+        var roles = model.roleNames()
         for (var roleKey in roles) {
             var roleName = roles[roleKey]
             var value = model.data(modelIndex, parseInt(roleKey))
@@ -229,7 +353,8 @@ ListView {
             if (value === undefined || value === null) {
                 if (roleName === "url" || roleName === "icon" || roleName === "subitems_json" || 
                     roleName === "extract_sha256" || roleName === "init_format" || roleName === "release_date" ||
-                    roleName === "tooltip" || roleName === "website" || roleName === "architecture") {
+                    roleName === "tooltip" || roleName === "website" || roleName === "architecture" ||
+                    roleName === "eula_url") {
                     value = ""
                 } else if (roleName === "image_download_size" || roleName === "extract_size") {
                     value = 0
@@ -253,9 +378,10 @@ ListView {
         return data
     }
     
-    // Helper function to select an item programmatically
+    // Helper function to select an item programmatically. Refuses an
+    // unselectable index for the same reason the key handlers do.
     function selectItem(index) {
-        if (index >= 0 && index < count) {
+        if (index >= 0 && index < count && root.isItemSelectable(index)) {
             currentIndex = index
             var item = itemAtIndex(index)
             root.itemSelected(index, item)

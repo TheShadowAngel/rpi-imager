@@ -19,7 +19,7 @@ class CurlFetchTask : public QRunnable
 {
 public:
     CurlFetchTask(CurlFetcher *fetcher, const QUrl &url)
-        : _fetcher(fetcher), _url(url)
+        : _fetcher(fetcher), _url(url), _maxSize(fetcher->maxSize())
     {
         setAutoDelete(true);
     }
@@ -32,7 +32,9 @@ public:
             return;
         }
         
-        QByteArray data;
+        Sink sink;
+        sink.limit = _maxSize;
+        QByteArray &data = sink.data;
         QString error;
         QString stats;
         char errorBuffer[CURL_ERROR_SIZE] = {0};
@@ -57,7 +59,7 @@ public:
         
         // Set up write callback to capture response data
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &data);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
         
         // Set up progress callback for cancellation support
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progressCallback);
@@ -67,8 +69,14 @@ public:
         // Perform the request
         CURLcode res = curl_easy_perform(curl);
         
+        // Track the effective URL after redirects (empty string if not available)
+        QString effectiveUrlStr;
+        
         if (res == CURLE_ABORTED_BY_CALLBACK) {
             error = QStringLiteral("Cancelled");
+        } else if (res == CURLE_WRITE_ERROR && sink.exceeded) {
+            error = QStringLiteral("Response is larger than %1 bytes").arg(sink.limit);
+            data.clear();
         } else if (res != CURLE_OK) {
             // Build detailed error message
             long httpCode = 0;
@@ -84,7 +92,17 @@ public:
             }
             qDebug() << "CurlFetcher: fetch failed for" << _url.toString() << "-" << error;
         } else {
-            // Success - collect CURL connection timing metrics for performance analysis
+            // URL normalisation alone does not mean curl followed a redirect.
+            long redirectCount = 0;
+            curl_easy_getinfo(curl, CURLINFO_REDIRECT_COUNT, &redirectCount);
+            char *effectiveUrl = nullptr;
+            curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &effectiveUrl);
+            if (redirectCount > 0 && effectiveUrl) {
+                effectiveUrlStr = QString::fromUtf8(effectiveUrl);
+                qDebug() << "CurlFetcher: URL was redirected from" << _url.toString() << "to" << effectiveUrlStr;
+            }
+            
+            // Collect CURL connection timing metrics for performance analysis
             double dnsTime = 0, connectTime = 0, tlsTime = 0, startTransferTime = 0, totalTime = 0;
             curl_off_t downloadSpeed = 0;
             curl_off_t downloadSize = 0;
@@ -125,15 +143,27 @@ public:
         }
         
         curl_easy_cleanup(curl);
-        deliverResult(data, error, stats);
+        deliverResult(data, error, stats, effectiveUrlStr);
     }
     
 private:
+    struct Sink {
+        QByteArray data;
+        qint64 limit = 0;
+        bool exceeded = false;
+    };
+
     static size_t writeCallback(char *ptr, size_t size, size_t nmemb, void *userdata)
     {
-        auto *buffer = static_cast<QByteArray*>(userdata);
+        auto *sink = static_cast<Sink*>(userdata);
         size_t totalSize = size * nmemb;
-        buffer->append(ptr, static_cast<qsizetype>(totalSize));
+        // Checked as the body arrives, so an oversized one is never held whole.
+        if (sink->limit > 0
+            && sink->data.size() + static_cast<qint64>(totalSize) > sink->limit) {
+            sink->exceeded = true;
+            return 0;  // curl ends the transfer with CURLE_WRITE_ERROR
+        }
+        sink->data.append(ptr, static_cast<qsizetype>(totalSize));
         return totalSize;
     }
     
@@ -147,7 +177,7 @@ private:
         return task->_fetcher->isCancelled() ? 1 : 0;
     }
     
-    void deliverResult(const QByteArray &data, const QString &error, const QString &stats)
+    void deliverResult(const QByteArray &data, const QString &error, const QString &stats, const QString &effectiveUrl = QString())
     {
         // Only deliver if fetcher still exists
         if (_fetcher) {
@@ -155,12 +185,14 @@ private:
                                       Qt::QueuedConnection,
                                       Q_ARG(QByteArray, data),
                                       Q_ARG(QString, error),
-                                      Q_ARG(QString, stats));
+                                      Q_ARG(QString, stats),
+                                      Q_ARG(QString, effectiveUrl));
         }
     }
     
     QPointer<CurlFetcher> _fetcher;  // QPointer to detect fetcher destruction
     QUrl _url;
+    qint64 _maxSize;
 };
 
 // ----------------------------------------------------------------------------
@@ -187,6 +219,7 @@ void CurlFetcher::fetch(const QUrl &url)
                                   Qt::QueuedConnection,
                                   Q_ARG(QByteArray, QByteArray()),
                                   Q_ARG(QString, QStringLiteral("Unsupported URL scheme")),
+                                  Q_ARG(QString, QString()),
                                   Q_ARG(QString, QString()));
         return;
     }
@@ -204,7 +237,7 @@ void CurlFetcher::cancel()
     _cancelled.store(true, std::memory_order_relaxed);
 }
 
-void CurlFetcher::onFetchComplete(const QByteArray &data, const QString &errorMsg, const QString &stats)
+void CurlFetcher::onFetchComplete(const QByteArray &data, const QString &errorMsg, const QString &stats, const QString &effectiveUrl)
 {
     // Emit connection stats if available (for performance tracking)
     if (!stats.isEmpty()) {
@@ -214,7 +247,9 @@ void CurlFetcher::onFetchComplete(const QByteArray &data, const QString &errorMs
     if (!errorMsg.isEmpty()) {
         emit error(errorMsg, _url);
     } else {
-        emit finished(data, _url);
+        // Use effective URL if available, otherwise fall back to original URL
+        QUrl finalUrl = effectiveUrl.isEmpty() ? _url : QUrl(effectiveUrl);
+        emit finished(data, _url, finalUrl);
     }
     
     // Auto-delete after delivering result

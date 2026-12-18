@@ -37,6 +37,7 @@ You can customise the behaviour of `create_local_json.py` with the following com
   * `--verify-checksums` - check that any matching local filenames also match the `image_download_sha256` in the online manifest, before adding them to the output (ignored with `--online`)
   * `--capabilities CAP [CAP ...]` - add OS capabilities to enable features in the customization wizard
   * `--device-capabilities CAP [CAP ...]` - add device (hardware) capabilities to all devices
+  * `--eula-url URL` - require a licence to be accepted before any OS in the manifest is written; _URL_ must be `https://` and serve plain UTF-8 text of at most 256 KiB
 
 ### Available OS capabilities
 
@@ -46,11 +47,13 @@ The `--capabilities` option accepts one or more of the following values:
 |------------|-------------|
 | `i2c` | Enable I2C interface option |
 | `onewire` | Enable 1-Wire interface option |
+| `passwordless_sudo` | Enable passwordless sudo option in user setup |
 | `rpi_connect` | Enable Raspberry Pi Connect setup |
 | `secure_boot` | Enable secure boot signing |
 | `serial` | Enable serial interface option |
 | `spi` | Enable SPI interface option |
 | `usb_otg` | Enable USB Gadget mode option |
+| `user_required` | Require a username and password before writing |
 
 ### Available device capabilities
 
@@ -66,6 +69,26 @@ The `--device-capabilities` option accepts one or more of the following values:
 | `usb_otg` | Device supports USB Gadget mode |
 
 **Note:** Interface capabilities (`i2c`, `spi`, `onewire`, `serial`, `usb_otg`) require both hardware (device) and OS support to be available in the customization wizard. You typically need to specify the same capabilities in both `--capabilities` and `--device-capabilities`.
+
+### Block map (bmap) support
+
+When flashing via the fastboot protocol (USB-C direct flash to Compute
+Modules or Pi 5), Imager can use a `.bmap` file to skip unallocated blocks,
+significantly reducing flash time.
+
+If a `.bmap` file exists alongside a local image (same name with `.bmap`
+extension appended, e.g., `image.img.xz.bmap` or `image.img.bmap`), the
+script will automatically include a `bmap_url` field in the manifest entry
+pointing to the sidecar file.
+
+You can generate a bmap file for any image using
+[bmaptool](https://github.com/yoctoproject/bmaptool):
+```
+bmaptool create image.img -o image.img.bmap
+```
+
+The bmap has no effect on normal SD card writes — it only optimises the
+fastboot sideload path.
 
 ### Examples
 

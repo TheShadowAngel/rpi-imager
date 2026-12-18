@@ -3,7 +3,8 @@
  * Copyright (C) 2025 Raspberry Pi Ltd
  */
 
-import QtCore
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -22,7 +23,6 @@ BaseDialog {
         cancelButton.implicitWidth + saveButton.implicitWidth + Style.spacingMedium * 2
     ) + Style.cardPadding * 4  // Double padding: contentLayout + optionsLayout margins
 
-    // imageWriter is inherited from BaseDialog
     property var wizardContainer: null
 
     property bool initialized: false
@@ -33,7 +33,7 @@ BaseDialog {
     Component.onCompleted: {
         registerFocusGroup("header", function(){
             // Only include header text when screen reader is active (otherwise it's not focusable)
-            if (popup.imageWriter && popup.imageWriter.isScreenReaderActive()) {
+            if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                 return [headerText]
             }
             return []
@@ -53,28 +53,28 @@ BaseDialog {
     }
 
     Connections {
-        target: imageWriter
-        function onFileSelected(fileUrl) {
+        target: ImageWriterSingleton
+        function onFileSelected(fileUrl, purpose) {
+            // See OSSelectionStep: one shared dialog, one broadcast result,
+            // so only the selection this dialog asked for is ours.
+            if (purpose !== "repository")
+                return
             popup.selectedRepo = fileUrl
         }
     }
 
     // Header
-    Text {
+    FocusableHeading {
         id: headerText
         text: qsTr("Content Repository")
-        font.pixelSize: Style.fontSizeLargeHeading
+        font.pointSize: Style.fontSizeLargeHeading
         font.family: Style.fontFamilyBold
         font.bold: true
         color: Style.formLabelColor
         Layout.fillWidth: true
         horizontalAlignment: Text.AlignHCenter
-        Accessible.role: Accessible.Heading
         Accessible.name: text + ", " + qsTr("Choose the source for operating system images")
         Accessible.ignored: false
-        Accessible.focusable: popup.imageWriter ? popup.imageWriter.isScreenReaderActive() : false
-        focusPolicy: (popup.imageWriter && popup.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-        activeFocusOnTab: popup.imageWriter ? popup.imageWriter.isScreenReaderActive() : false
     }
 
     // Options section
@@ -96,6 +96,7 @@ BaseDialog {
 
             ImRadioButton {
                 id: radioOfficial
+                objectName: "repoOfficialRadio"
                 text: "Raspberry Pi (default)"
                 accessibleDescription: qsTr("Use the official Raspberry Pi operating system repository")
                 checked: true
@@ -105,6 +106,7 @@ BaseDialog {
 
             ImRadioButton {
                 id: radioCustomFile
+                objectName: "repoCustomFileRadio"
                 text: qsTr("Use custom file")
                 accessibleDescription: qsTr("Load operating system list from a JSON file on your computer")
                 checked: false
@@ -121,6 +123,7 @@ BaseDialog {
 
             ImRadioButton {
                 id: radioCustomUri
+                objectName: "repoCustomUriRadio"
                 text: qsTr("Use custom URL")
                 accessibleDescription: qsTr("Download operating system list from a custom web address")
                 checked: false
@@ -142,26 +145,28 @@ BaseDialog {
 
                 ImTextField {
                     id: fieldCustomRepository
-                    text: selectedRepo !== "" ? UrlFmt.display(selectedRepo) : ""
+                    objectName: "repoCustomFilePathField"
+                    text: popup.selectedRepo !== "" ? UrlFmt.display(popup.selectedRepo) : ""
                     Layout.fillWidth: true
                     placeholderText: qsTr("Please select a custom repository json file")
-                    font.pixelSize: Style.fontSizeInput
+                    font.pointSize: Style.fontSizeInput
                     readOnly: true
                     activeFocusOnTab: true
                 }
 
                 ImButton {
                     id: browseButton
+                    objectName: "repoBrowseButton"
                     text: CommonStrings.browse
                     accessibleDescription: qsTr("Select a custom repository JSON file from your computer")
                     Layout.minimumWidth: 80
                     activeFocusOnTab: true
                     onClicked: {
                         // Prefer native file dialog via Imager's wrapper, but only if available
-                        if (imageWriter.nativeFileDialogAvailable()) {
+                        if (ImageWriterSingleton.nativeFileDialogAvailable()) {
                             // Defer opening the native dialog until after the current event completes
                             Qt.callLater(function () {
-                                imageWriter.openFileDialog(qsTr("Select Repository"), CommonStrings.repoFiltersString);
+                                ImageWriterSingleton.openFileDialog(qsTr("Select Repository"), CommonStrings.repoFiltersString, "repository");
                             });
                         } else {
                             // Fallback to QML dialog (forced non-native)
@@ -173,16 +178,18 @@ BaseDialog {
 
             ImTextField {
                 id: fieldCustomUri
+                objectName: "repoCustomUriField"
                 visible: radioCustomUri.checked
                 Layout.fillWidth: true
                 text: popup.customRepoUri
                 placeholderText: "https://example.com/repo.json"
-                font.pixelSize: Style.fontSizeInput
+                font.pointSize: Style.fontSizeInput
                 activeFocusOnTab: true
                 inputMethodHints: Qt.ImhUrlCharactersOnly
+                trimWhitespace: true
 
                 // Use ImageWriter's validation method for consistency
-                property bool isValid: popup.imageWriter && popup.imageWriter.isValidRepoUrl(text)
+                property bool isValid: ImageWriterSingleton && ImageWriterSingleton.isValidRepoUrl(fieldCustomUri.value)
             }
         }
     }
@@ -212,6 +219,7 @@ BaseDialog {
 
             ImButton {
                 id: cancelButton
+                objectName: "repoCancelButton"
                 text: CommonStrings.cancel
                 accessibleDescription: qsTr("Close the repository dialog without changing the content source")
                 Layout.minimumWidth: Style.buttonWidthMinimum
@@ -224,14 +232,15 @@ BaseDialog {
 
             ImButtonRed {
                 id: saveButton
+                objectName: "repoApplyButton"
                 enabled: (radioOfficial.checked
                          || (radioCustomFile.checked && popup.selectedRepo.toString() !== "")
                          || (radioCustomUri.checked && fieldCustomUri.isValid))
                          // Disable while write is in progress to prevent restarting during write
-                         && (imageWriter.writeState === ImageWriter.Idle ||
-                             imageWriter.writeState === ImageWriter.Succeeded ||
-                             imageWriter.writeState === ImageWriter.Failed ||
-                             imageWriter.writeState === ImageWriter.Cancelled)
+                         && (ImageWriterSingleton.writeState === ImageWriterSingleton.Idle ||
+                             ImageWriterSingleton.writeState === ImageWriterSingleton.Succeeded ||
+                             ImageWriterSingleton.writeState === ImageWriterSingleton.Failed ||
+                             ImageWriterSingleton.writeState === ImageWriterSingleton.Cancelled)
                 // TODO: only show or enable when settings changed
                 text: qsTr("Apply & Restart")
                 accessibleDescription: qsTr("Apply the new content repository and restart the wizard from the beginning")
@@ -262,14 +271,14 @@ BaseDialog {
         if (!initialized) {
             initialized = true
 
-            if (imageWriter.customRepo()) {
+            if (ImageWriterSingleton.customRepo()) {
                 // Get URL as string to check the scheme
-                var repoStr = imageWriter.osListUrl().toString()
+                var repoStr = ImageWriterSingleton.osListUrl().toString()
                 if (repoStr.startsWith("file:")) {
                     radioOfficial.checked = false
                     radioCustomFile.checked = true
                     radioCustomUri.checked = false
-                    selectedRepo = imageWriter.osListUrl()
+                    selectedRepo = ImageWriterSingleton.osListUrl()
                     originalRepo = repoStr
                 } else if (repoStr.startsWith("http:") || repoStr.startsWith("https:")) {
                     radioOfficial.checked = false
@@ -301,16 +310,16 @@ BaseDialog {
         // Save settings to ImageWriter
         // Only save repository setting if it has actually changed
         if (radioOfficial.checked && originalRepo !== "") {
-            imageWriter.refreshOsListFromDefaultUrl()
+            ImageWriterSingleton.refreshOsListFromDefaultUrl()
             // reset wizard to device selection because the repository changed
             wizardContainer.resetWizard()
         } else if (radioCustomFile.checked && originalRepo !== selectedRepo.toString()) {
-            imageWriter.refreshOsListFrom(selectedRepo)
+            ImageWriterSingleton.refreshOsListFrom(selectedRepo)
             // reset wizard to device selection because the repository changed
             wizardContainer.resetWizard()
-        } else if (radioCustomUri.checked && originalRepo !== fieldCustomUri.text) {
+        } else if (radioCustomUri.checked && originalRepo !== fieldCustomUri.value) {
             // QML auto-converts string to QUrl for C++ method
-            imageWriter.refreshOsListFrom(fieldCustomUri.text)
+            ImageWriterSingleton.refreshOsListFrom(fieldCustomUri.value)
             // reset wizard to device selection because the repository changed
             wizardContainer.resetWizard()
         }
@@ -325,7 +334,6 @@ BaseDialog {
 
     ImFileDialog {
         id: repoFileDialog
-        imageWriter: popup.imageWriter
         dialogTitle: qsTr("Select custom repository")
         nameFilters: CommonStrings.repoFiltersList
         onAccepted: {

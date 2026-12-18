@@ -3,6 +3,8 @@
  * Copyright (C) 2025 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtCore
 import QtQuick
 import QtQuick.Controls
@@ -25,9 +27,31 @@ BaseDialog {
     property bool isSaveDialog: false
     property string suggestedFilename: ""
 
+    // Where an open dialog's "Removable drives" leads. Empty means the
+    // platform's usual place; a caller that mounts drives itself, as the
+    // embedded build does, says where it put them.
+    property string removableDrivesFolder: ""
+    onRemovableDrivesFolderChanged: {
+        if (!dialog.isSaveDialog && placesModel.count > 0)
+            placesModel.setProperty(0, "url", dialog._removableDrivesPath())
+    }
+
+    function _removableDrivesPath() {
+        if (dialog.removableDrivesFolder.length > 0)
+            return dialog.removableDrivesFolder
+        if (Qt.platform.os === "linux")
+            return "file:///mnt"
+        if (Qt.platform.os === "osx" || Qt.platform.os === "darwin")
+            return "file:///Volumes"
+        // Windows lists every drive at the root, and anything else has
+        // nowhere better to go.
+        return "file:///"
+    }
+
     // Use Dialog's built-in accepted/rejected signals; do not redeclare to avoid overrides
 
     property string _currentFilename: suggestedFilename
+    property string _pathFieldFile: ""
     
     function open() {
         // For save dialogs, initialize filename from suggestion
@@ -71,6 +95,15 @@ BaseDialog {
         return out
     }
 
+    function _looksLikeFilePath(path) {
+        var s = String(path || "").trim()
+        if (!s || s.endsWith("/"))
+            return false
+        var lastSlash = s.lastIndexOf("/")
+        var basename = (lastSlash >= 0) ? s.substring(lastSlash + 1) : s
+        return basename.indexOf(".") > 0
+    }
+
     // Normalize a typed path to a file URL
     function _toFileUrl(path) {
         if (!path)
@@ -83,17 +116,22 @@ BaseDialog {
         }
         if (s.indexOf("file://") === 0)
             return s
+        // Backslashes first: a path typed or pasted on Windows arrives with
+        // them, and every test below is written against forward slashes.
+        s = s.replace(/\\/g, "/")
         // Allow absolute paths
-        if (s.indexOf("/") === 0)
-            return "file://" + s
+        if (s.indexOf("/") === 0 || /^[A-Za-z]:\//.test(s))
+            return String(ImageWriterSingleton.fileUrlFromLocalPath(s))
         return s // fallback; caller may provide URL
     }
 
-    // Convert a URL to a display path (strip file:// scheme)
+    // Decode a file URL for display and for joining typed filenames.
     function _toDisplayPath(u) {
         var s = String(u || "").trim()
         if (s.indexOf("file://") === 0) {
-            var p = s.substring(7)
+            var p = ImageWriterSingleton.localPathFromUrl(s)
+            if (/^\/[A-Za-z]:/.test(p))
+                p = p.substring(1)
             return p.length > 0 ? p : "/"
         }
         return s
@@ -111,17 +149,20 @@ BaseDialog {
 
     // Return true if the given url/path resolves to filesystem root
     function _isRoot(u) {
-        var s = String(u || "").trim()
-        if (s.indexOf("file://") === 0) s = s.substring(7)
+        // Through _toDisplayPath rather than stripping the scheme here: taking
+        // seven characters off "file:///C:/" leaves "/C:/", which is not a path
+        // and never compares equal to anything.
+        var s = _toDisplayPath(u)
         // Normalize trailing slashes
         while (s.length > 1 && s.endsWith("/")) s = s.substring(0, s.length - 1)
-        return s === "/"
+        // "/" on Unix, "C:" once a drive path has had its trailing slash taken
+        // off. Both are the top of the tree, and _parentUrl has to stop there.
+        return s === "/" || /^[A-Za-z]:$/.test(s)
     }
 
     // Compute normalized parent folder URL without '..' segments
     function _parentUrl(u) {
-        var s = String(u || "").trim()
-        if (s.indexOf("file://") === 0) s = s.substring(7)
+        var s = _toDisplayPath(u)
         // Strip trailing slashes
         while (s.length > 1 && s.endsWith("/")) s = s.substring(0, s.length - 1)
         if (s === "/") return "file:///"
@@ -129,7 +170,10 @@ BaseDialog {
         if (slash <= 0) return "file:///"
         var parent = s.substring(0, slash)
         if (parent.length === 0) parent = "/"
-        return "file://" + parent
+        // Back through _toFileUrl rather than concatenating: "file://" + "C:/x"
+        // puts the drive letter in the authority, and QUrl then reads it as a
+        // host named "c" with the path "/x".
+        return _toFileUrl(parent)
     }
 
     function _canGoUp() { return !_isRoot(dialog.currentFolder) }
@@ -173,13 +217,14 @@ BaseDialog {
     }
 
     // Places model for left pane
-    ListModel { id: placesModel }
+    ListModel { id: placesModel; objectName: "placesModel" }
 
     onCurrentFolderChanged: {
         // Ensure address bar follows folder changes
         pathField.text = dialog._toDisplayPath(dialog.currentFolder)
         // Reset selection when navigating
         dialog.selectedFile = ""
+        dialog._pathFieldFile = ""
     }
 
     // Override escape handler to call rejected signal
@@ -198,36 +243,24 @@ BaseDialog {
         
         // Add places based on dialog mode
         if (dialog.isSaveDialog) {
-            // Save dialogs get common save locations
+            // Save dialogs get common save locations. StandardPaths answers
+            // with a url, already escaped: prefixing "file://" broke all three.
             var docsPath = String(StandardPaths.writableLocation(StandardPaths.DocumentsLocation))
             if (docsPath && docsPath.length > 0) {
-                placesModel.append({ label: qsTr("Documents"), url: "file://" + docsPath })
+                placesModel.append({ label: qsTr("Documents"), url: docsPath })
             }
             
             var downloadPath = String(StandardPaths.writableLocation(StandardPaths.DownloadLocation))
             if (downloadPath && downloadPath.length > 0) {
-                placesModel.append({ label: qsTr("Downloads"), url: "file://" + downloadPath })
+                placesModel.append({ label: qsTr("Downloads"), url: downloadPath })
             }
             
             var homePath = String(StandardPaths.writableLocation(StandardPaths.HomeLocation))
             if (homePath && homePath.length > 0) {
-                placesModel.append({ label: qsTr("Home"), url: "file://" + homePath })
+                placesModel.append({ label: qsTr("Home"), url: homePath })
             }
         } else {
-            // Open dialogs get removable drives shortcut based on platform
-            var removableDrivesPath = ""
-            if (Qt.platform.os === "linux") {
-                removableDrivesPath = "file:///mnt"
-            } else if (Qt.platform.os === "osx" || Qt.platform.os === "darwin") {
-                removableDrivesPath = "file:///Volumes"
-            } else if (Qt.platform.os === "windows") {
-                // On Windows, show root which lists all drives
-                removableDrivesPath = "file:///"
-            } else {
-                // Fallback to root for other platforms
-                removableDrivesPath = "file:///"
-            }
-            placesModel.append({ label: qsTr("Removable drives"), url: removableDrivesPath })
+            placesModel.append({ label: qsTr("Removable drives"), url: dialog._removableDrivesPath() })
         }
         
         // Initialize path field text
@@ -280,22 +313,42 @@ BaseDialog {
         
         Text {
             id: titleText
+            textFormat: Text.PlainText
             text: dialog.dialogTitle
-            font.pixelSize: Style.fontSizeHeading
+            font.pointSize: Style.fontSizeHeading
             font.family: Style.fontFamilyBold
             font.bold: true
             color: Style.formLabelColor
         }
         
-        TextField {
+        // ImTextField rather than a bare TextField so that a path pasted with a
+        // trailing newline is scrubbed on the way in (see issues #1627, #1687);
+        // it also supplies the font, focus and accessibility defaults this field
+        // previously set by hand.
+        ImTextField {
             id: pathField
+            objectName: "fileDialogPathField"
             Layout.fillWidth: true
             text: dialog._toDisplayPath(dialog.currentFolder)
-            placeholderText: qsTr("Enter path or URL…")
-            activeFocusOnTab: true
+            placeholderText: dialog.isSaveDialog
+                ? qsTr("Enter path or URL\u2026")
+                : qsTr("Enter folder or file path\u2026")
+            trimWhitespace: true
+            onTextChanged: {
+                if (!dialog.isSaveDialog) {
+                    dialog._pathFieldFile = dialog._looksLikeFilePath(pathField.value)
+                        ? dialog._toFileUrl(pathField.value) : ""
+                }
+            }
             onAccepted: {
-                var newUrl = dialog._toFileUrl(text)
-                if (newUrl && newUrl.length > 0) {
+                var newUrl = dialog._toFileUrl(pathField.value)
+                if (!newUrl || newUrl.length === 0)
+                    return
+                if (!dialog.isSaveDialog && dialog._looksLikeFilePath(pathField.value)) {
+                    dialog.selectedFile = newUrl
+                    dialog.close()
+                    dialog.accepted()
+                } else {
                     dialog.currentFolder = newUrl
                 }
             }
@@ -311,22 +364,24 @@ BaseDialog {
         
         Text {
             text: qsTr("File name:")
-            font.pixelSize: Style.fontSizeFormLabel
+            font.pointSize: Style.fontSizeFormLabel
             font.family: Style.fontFamily
             color: Style.formLabelColor
         }
         
-        TextField {
+        ImTextField {
             id: filenameField
+            objectName: "fileDialogFilenameField"
             Layout.fillWidth: true
             text: dialog._currentFilename
             placeholderText: qsTr("Enter filename…")
             activeFocusOnTab: dialog.isSaveDialog
+            trimWhitespace: true
             onTextChanged: {
                 dialog._currentFilename = text
             }
             onAccepted: {
-                if (text.trim().length > 0) {
+                if (filenameField.value.length > 0) {
                     dialog.selectedFile = dialog._toFileUrl(dialog._buildFilePath())
                     dialog.close()
                     dialog.accepted()
@@ -351,7 +406,7 @@ BaseDialog {
             padding: 8
             background: Rectangle {
                 color: Style.mainBackgroundColor
-                radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.sectionBorderRadiusEmbedded : Style.sectionBorderRadius
+                radius: Style.cornerRadius(Style.sectionBorderRadius)
                 border.color: Style.popupBorderColor
                 border.width: Style.sectionBorderWidth
                 antialiasing: true
@@ -364,16 +419,18 @@ BaseDialog {
 
                 ListView {
                     id: placesList
+                    objectName: "fileDialogPlacesList"
                     Layout.fillWidth: true
                     Layout.preferredHeight: contentHeight
                     clip: true
                     activeFocusOnTab: true
+                    focusPolicy: Qt.TabFocus
                     model: placesModel
                     currentIndex: -1  // No item selected by default
                     highlightFollowsCurrentItem: true
                     highlight: Rectangle {
                         color: placesList.activeFocus ? Style.listViewHighlightColor : Qt.rgba(0, 0, 0, 0.05)
-                        radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                        radius: Style.cornerRadius(Style.listItemBorderRadius)
                         antialiasing: true
                         visible: placesList.currentIndex >= 0
                     }
@@ -397,12 +454,12 @@ BaseDialog {
                             color: {
                                 if (ListView.isCurrentItem && placesList.activeFocus)
                                     return Style.listViewHighlightColor
-                                else if (hovered)
+                                else if (leftPane.hovered)
                                     return Style.listViewHoverRowBackgroundColor
                                 else
                                     return "transparent"
                             }
-                            radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                            radius: Style.cornerRadius(Style.listItemBorderRadius)
                             antialiasing: true
                         }
                         onClicked: {
@@ -434,7 +491,7 @@ BaseDialog {
 
                 Text { 
                     text: qsTr("Folders")
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     color: Style.textDescriptionColor
                     Layout.fillWidth: true
                     Layout.topMargin: 8
@@ -443,17 +500,19 @@ BaseDialog {
 
                 ListView {
                     id: subfoldersList
+                    objectName: "fileDialogFoldersList"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
                     activeFocusOnTab: true
+                    focusPolicy: Qt.TabFocus
                     model: dirsOnlyModel
                     spacing: 2
                     currentIndex: -1  // No item selected by default
                     highlightFollowsCurrentItem: true
                     highlight: Rectangle {
                         color: subfoldersList.activeFocus ? Style.listViewHighlightColor : Qt.rgba(0, 0, 0, 0.05)
-                        radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                        radius: Style.cornerRadius(Style.listItemBorderRadius)
                         antialiasing: true
                         visible: subfoldersList.currentIndex >= 0
                     }
@@ -475,7 +534,7 @@ BaseDialog {
                     delegate: ItemDelegate {
                         required property int index
                         required property string fileName
-                        required property string fileURL
+                        required property url fileUrl
                         
                         width: (ListView.view ? ListView.view.width : 0)
                         text: "📁 " + fileName
@@ -486,17 +545,17 @@ BaseDialog {
                             color: {
                                 if (ListView.isCurrentItem && subfoldersList.activeFocus)
                                     return Style.listViewHighlightColor
-                                else if (hovered)
+                                else if (leftPane.hovered)
                                     return Style.listViewHoverRowBackgroundColor
                                 else
                                     return "transparent"
                             }
-                            radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                            radius: Style.cornerRadius(Style.listItemBorderRadius)
                             antialiasing: true
                         }
                         onClicked: {
                             subfoldersList.currentIndex = index
-                            dialog.currentFolder = fileURL
+                            dialog.currentFolder = fileUrl
                         }
                     }
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; width: Style.scrollBarWidth }
@@ -512,12 +571,12 @@ BaseDialog {
                     }
                     Keys.onEnterPressed: {
                         if (currentIndex >= 0) {
-                            dialog.currentFolder = model.get(currentIndex, "fileURL")
+                            dialog.currentFolder = model.get(currentIndex, "fileUrl")
                         }
                     }
                     Keys.onReturnPressed: {
                         if (currentIndex >= 0) {
-                            dialog.currentFolder = model.get(currentIndex, "fileURL")
+                            dialog.currentFolder = model.get(currentIndex, "fileUrl")
                         }
                     }
                 }
@@ -531,7 +590,7 @@ BaseDialog {
             padding: 8
             background: Rectangle {
                 color: Style.mainBackgroundColor
-                radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.sectionBorderRadiusEmbedded : Style.sectionBorderRadius
+                radius: Style.cornerRadius(Style.sectionBorderRadius)
                 border.color: Style.popupBorderColor
                 border.width: Style.sectionBorderWidth
                 antialiasing: true
@@ -544,41 +603,10 @@ BaseDialog {
                 anchors.fill: parent
                 activeFocusOnTab: false  // Don't focus the ScrollView itself, only its children
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; width: Style.scrollBarWidth }
-                
-                property int currentFileIndex: -1
-                
-                Keys.onUpPressed: {
-                    if (currentFileIndex > 0) {
-                        currentFileIndex--
-                        // Update selection
-                        var fileItem = fileColumn.children[currentFileIndex + 1] // +1 because of up entry
-                        if (fileItem && fileItem.fileURL) {
-                            dialog.selectedFile = fileItem.fileURL
-                        }
-                    }
-                }
-                Keys.onDownPressed: {
-                    if (currentFileIndex < filesOnlyModel.count - 1) {
-                        currentFileIndex++
-                        // Update selection
-                        var fileItem = fileColumn.children[currentFileIndex + 1] // +1 because of up entry
-                        if (fileItem && fileItem.fileURL) {
-                            dialog.selectedFile = fileItem.fileURL
-                        }
-                    }
-                }
-                Keys.onEnterPressed: {
-                    if (dialog.selectedFile && String(dialog.selectedFile).length > 0) {
-                        dialog.close()
-                        dialog.accepted()
-                    }
-                }
-                Keys.onReturnPressed: {
-                    if (dialog.selectedFile && String(dialog.selectedFile).length > 0) {
-                        dialog.close()
-                        dialog.accepted()
-                    }
-                }
+
+                // This used to carry its own Up/Down/Enter/Return handlers
+                // and a currentFileIndex to go with them. They could not
+                // work, and were removed rather than covered.
 
                 Column {
                     id: fileColumn
@@ -588,6 +616,7 @@ BaseDialog {
                     // Up entry at top of right pane - always show when not at root
                     ImButton {
                         id: upEntry
+                        objectName: "fileDialogUpEntry"
                         width: parent.width
                         visible: dialog._canGoUp()
                         height: visible ? implicitHeight : 0
@@ -605,7 +634,7 @@ BaseDialog {
                         // Custom styling to make it look like a navigation item
                         background: Rectangle {
                             color: upEntry.hovered ? Qt.rgba(0, 0, 0, 0.1) : Qt.rgba(0, 0, 0, 0.03)
-                            radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                            radius: Style.cornerRadius(Style.listItemBorderRadius)
                             border.width: upEntry.activeFocus ? 2 : 1
                             border.color: upEntry.activeFocus ? Style.focusOutlineColor : Qt.rgba(0, 0, 0, 0.1)
                             antialiasing: true
@@ -613,7 +642,7 @@ BaseDialog {
                         
                         contentItem: Text {
                             text: upEntry.text
-                            font.pixelSize: Style.fontSizeDescription
+                            font.pointSize: Style.fontSizeDescription
                             font.family: Style.fontFamily
                             font.italic: true
                             color: Style.textDescriptionColor
@@ -626,6 +655,7 @@ BaseDialog {
                     // Files list with focus support (hidden in save mode)
                     ListView {
                         id: filesList
+                        objectName: "fileDialogFilesList"
                         width: fileColumn.width
                         height: dialog.isSaveDialog ? 0 : Math.max(contentHeight, filesOnlyModel.count === 0 ? 60 : 0)
                         visible: !dialog.isSaveDialog
@@ -637,7 +667,7 @@ BaseDialog {
                         
                         highlight: Rectangle {
                             color: filesList.activeFocus ? Style.listViewHighlightColor : Qt.rgba(0, 0, 0, 0.05)
-                            radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                            radius: Style.cornerRadius(Style.listItemBorderRadius)
                             antialiasing: true
                             visible: filesList.currentIndex >= 0
                         }
@@ -648,7 +678,7 @@ BaseDialog {
                                 currentIndex = 0
                                 // Set the selected file to the first file
                                 if (count > 0) {
-                                    dialog.selectedFile = model.get(0, "fileURL")
+                                    dialog.selectedFile = model.get(0, "fileUrl")
                                 }
                             }
                         }
@@ -657,20 +687,20 @@ BaseDialog {
                         Keys.onUpPressed: {
                             if (currentIndex > 0) {
                                 currentIndex--
-                                dialog.selectedFile = model.get(currentIndex, "fileURL")
+                                dialog.selectedFile = model.get(currentIndex, "fileUrl")
                             }
                         }
                         Keys.onDownPressed: {
                             if (currentIndex < count - 1) {
                                 currentIndex++
-                                dialog.selectedFile = model.get(currentIndex, "fileURL")
+                                dialog.selectedFile = model.get(currentIndex, "fileUrl")
                             }
                         }
                         
                         delegate: ItemDelegate {
                             required property int index
                             required property string fileName
-                            required property string fileURL
+                            required property url fileUrl
                             
                             width: fileColumn.width
                             text: "📄 " + fileName
@@ -679,7 +709,7 @@ BaseDialog {
                             Accessible.name: qsTr("File: %1").arg(fileName)
                             background: Rectangle {
                                 color: {
-                                    if (dialog.selectedFile === fileURL)
+                                    if (dialog.selectedFile === fileUrl)
                                         return Style.listViewHighlightColor
                                     else if (ListView.isCurrentItem && filesList.activeFocus)
                                         return Style.listViewHighlightColor
@@ -688,12 +718,12 @@ BaseDialog {
                                     else
                                         return "transparent"
                                 }
-                                radius: (dialog.imageWriter && dialog.imageWriter.isEmbeddedMode()) ? Style.listItemBorderRadiusEmbedded : Style.listItemBorderRadius
+                                radius: Style.cornerRadius(Style.listItemBorderRadius)
                                 antialiasing: true
                             }
                             onClicked: {
                                 filesList.currentIndex = index
-                                dialog.selectedFile = fileURL
+                                dialog.selectedFile = fileUrl
                             }
                         }
                         
@@ -715,7 +745,7 @@ BaseDialog {
                             anchors.centerIn: parent
                             visible: !dialog.isSaveDialog && filesOnlyModel.count === 0
                             text: qsTr("No files in this folder")
-                            font.pixelSize: Style.fontSizeDescription
+                            font.pointSize: Style.fontSizeDescription
                             font.family: Style.fontFamily
                             font.italic: true
                             color: Style.textDescriptionColor
@@ -727,7 +757,7 @@ BaseDialog {
                         width: fileColumn.width
                         visible: dialog.isSaveDialog
                         text: qsTr("Navigate to a folder using the panel on the left,\nor type a path in the address bar above.")
-                        font.pixelSize: Style.fontSizeDescription
+                        font.pointSize: Style.fontSizeDescription
                         font.family: Style.fontFamily
                         font.italic: true
                         color: Style.textDescriptionColor
@@ -748,20 +778,24 @@ BaseDialog {
         Item { Layout.fillWidth: true }
         ImButton {
             id: cancelButton
+            objectName: "fileDialogCancelButton"
             text: CommonStrings.cancel
             activeFocusOnTab: true
             onClicked: { dialog.close(); dialog.rejected() }
         }
         ImButton {
             id: openButton
+            objectName: "fileDialogOpenButton"
             text: dialog.isSaveDialog ? qsTr("Save") : qsTr("Open")
-            enabled: dialog.isSaveDialog 
-                ? String(dialog._currentFilename).trim().length > 0 
-                : String(dialog.selectedFile).length > 0
+            enabled: dialog.isSaveDialog
+                ? String(dialog._currentFilename).trim().length > 0
+                : (String(dialog.selectedFile).length > 0 || String(dialog._pathFieldFile).length > 0)
             activeFocusOnTab: true
             onClicked: {
                 if (dialog.isSaveDialog) {
                     dialog.selectedFile = dialog._toFileUrl(dialog._buildFilePath())
+                } else if (String(dialog.selectedFile).length === 0 && dialog._looksLikeFilePath(pathField.text)) {
+                    dialog.selectedFile = dialog._toFileUrl(pathField.text)
                 }
                 dialog.close()
                 dialog.accepted()
@@ -769,6 +803,4 @@ BaseDialog {
         }
     }
 }
-
-
 

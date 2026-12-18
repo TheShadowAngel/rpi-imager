@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
@@ -17,6 +18,8 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QString>
+
+class WriteBufferProvider;
 
 /**
  * @brief Lock-free (for single producer/consumer) ring buffer with pre-allocated slots
@@ -30,6 +33,12 @@
  * - Zero-copy: producer writes directly to buffer, consumer reads directly
  * - Blocking acquire with timeout for graceful shutdown
  * - Thread-safe for single producer / single consumer pattern
+ * - Slots are tracked by identity, so they may be released in any order
+ *
+ * It can also be used as a plain slot pool (acquireWriteSlot() straight to
+ * releaseReadSlot(), skipping commit/acquireRead) which is how the write path
+ * hands buffers to asynchronous I/O: the slot stays valid until the write
+ * completes, and those completions arrive out of order.
  */
 class RingBuffer
 {
@@ -80,8 +89,14 @@ public:
      * @param numSlots Number of slots in the ring buffer
      * @param slotSize Size of each slot in bytes
      * @param alignment Memory alignment for slots (default 4096 for direct I/O)
+     * @param provider Supplies the slot memory. If null, an internal
+     *        HeapWriteBufferProvider is used (aligned heap allocation), which
+     *        matches the historical behaviour. A backend may pass a provider
+     *        whose memory is directly device-writable for a zero-copy path.
      */
-    RingBuffer(size_t numSlots, size_t slotSize, size_t alignment = 4096);
+    RingBuffer(size_t numSlots, size_t slotSize, size_t alignment = 4096,
+               uint32_t stallTimeoutMs = 90000,
+               std::shared_ptr<WriteBufferProvider> provider = nullptr);
     
     /**
      * @brief Destructor - frees all pre-allocated memory
@@ -95,7 +110,10 @@ public:
     /**
      * @brief Acquire a slot for writing (producer side)
      * 
-     * Blocks if no slots are available until one is released.
+     * Blocks if no slots are available until one is released. Only slots that
+     * have actually been released are handed out, so a slot still being read
+     * from -- for instance by an async write that has not completed yet -- is
+     * never returned, whatever order the releases arrive in.
      * 
      * @param timeoutMs Maximum time to wait in milliseconds (0 = infinite)
      * @return Pointer to slot, or nullptr if timeout/cancelled
@@ -125,7 +143,8 @@ public:
     /**
      * @brief Release a read slot after processing (consumer side)
      * 
-     * Makes the slot available for writing again.
+     * Makes that specific slot available for writing again. Slots may be
+     * released in any order; each is recycled individually.
      * 
      * @param slot The slot to release
      */
@@ -174,6 +193,12 @@ public:
     size_t numSlots() const { return _numSlots; }
 
     /**
+     * @brief Whether slot memory is directly device-writable (no copy).
+     * Reflects the backing provider; false for the default heap provider.
+     */
+    bool isZeroCopy() const;
+
+    /**
      * @brief Reset the ring buffer for reuse
      */
     void reset();
@@ -206,13 +231,20 @@ private:
     size_t _alignment;
     
     std::vector<Slot> _slots;
-    std::vector<char*> _memory;  // Raw memory blocks for cleanup
+    std::shared_ptr<WriteBufferProvider> _provider;  // Owns the slot memory
     
-    // Ring buffer indices
-    std::atomic<size_t> _writeIndex;  // Next slot to write
-    std::atomic<size_t> _readIndex;   // Next slot to read
-    std::atomic<size_t> _committedCount;  // Number of committed (readable) slots
-    std::atomic<size_t> _availableCount;  // Number of available (writable) slots
+    // Slot bookkeeping. Slots are tracked by identity rather than by a free
+    // count and a rotating index: releases can arrive out of order (async write
+    // completions do), and a count alone would let acquireWriteSlot() hand back
+    // the oldest slot while its write was still in flight, so the producer would
+    // overwrite a buffer the kernel was reading from. See #1598.
+    std::vector<size_t> _freeSlots;         // Indices free for writing (stack)
+    std::queue<size_t> _committedSlots;     // Committed indices, in commit order
+    std::vector<uint8_t> _slotInUse;        // Per-slot: handed out and not yet released
+    std::atomic<size_t> _committedCount;    // == _committedSlots.size(), for lock-free isComplete()
+    
+    // Map a slot pointer back to its index; returns _numSlots if not ours.
+    size_t slotIndex(const Slot* slot) const;
     
     // Synchronization
     std::mutex _mutex;
@@ -240,8 +272,16 @@ private:
     // Note: These should match TimeoutDefaults in timeout_utils.h for consistency.
     // We don't include timeout_utils.h here to avoid adding dependencies to this
     // low-level data structure, but values should be kept in sync.
-    static const uint32_t STALL_EVENT_THRESHOLD_MS = 50;   // = TimeoutDefaults::kRingBufferStallEventThresholdMs
-    static const uint32_t STALL_TIMEOUT_MS = 30000;        // = TimeoutDefaults::kRingBufferStallTimeoutMs
+    // Instance fields rather than constants so the stall timeout can be set
+    // per buffer: the stall path is thirty seconds of real waiting by
+    // design, which no test can sit through for each of the two stall types.
+    // The default is the shipped value, so nothing changes for callers that
+    // do not ask.
+    uint32_t STALL_EVENT_THRESHOLD_MS = 50;   // = TimeoutDefaults::kRingBufferStallEventThresholdMs
+    uint32_t STALL_TIMEOUT_MS = 90000;        // = TimeoutDefaults::kRingBufferStallTimeoutMs
+
+    uint64_t _producerStallMs = 0;
+    uint64_t _consumerStallMs = 0;
 };
 
 #endif // RINGBUFFER_H

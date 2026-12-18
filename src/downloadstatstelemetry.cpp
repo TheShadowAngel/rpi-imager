@@ -4,6 +4,7 @@
  */
 
 #include "downloadstatstelemetry.h"
+#include "imager_version.h"
 #include "curlnetworkconfig.h"
 #include "config.h"
 #include <QSettings>
@@ -14,15 +15,18 @@
 #include <QFile>
 #include <QRegularExpression>
 
-DownloadStatsTelemetry::DownloadStatsTelemetry(const QByteArray &url, const QByteArray &parentcategory, const QByteArray &osname, bool embedded, const QString &imagerLang, QObject *parent)
-    : QThread(parent), _url(TELEMETRY_URL)
+DownloadStatsTelemetry::DownloadStatsTelemetry(const QByteArray &url, const QByteArray &parentcategory, const QByteArray &osname, bool embedded, const QString &imagerLang, QObject *parent, const QByteArray &endpoint)
+    : QThread(parent), _url(endpoint)
 {
     QLocale locale;
     
-    // Extract clean numeric version (X.Y.Z) from IMAGER_VERSION_STR for telemetry
-    // Handles formats like: v2.0.0, v2.0.0-rc4-60-geac7c2f0, 2.0.0, etc.
+    // Extract clean numeric version (X.Y.Z, or X.Y.Z.W for a hotfix release) from
+    // IMAGER_VERSION_STR for telemetry.
+    // Handles formats like: v2.0.0, v2.0.0-rc4-60-geac7c2f0, 2.0.0, v2.0.11.1, etc.
+    // The fourth component must be kept: without it a hotfix is indistinguishable
+    // from the release it fixes, so uptake of the fix cannot be measured.
     QString versionStr(IMAGER_VERSION_STR);
-    static QRegularExpression versionRx("^v?([0-9]+\\.[0-9]+\\.[0-9]+)");
+    static QRegularExpression versionRx("^v?([0-9]+\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)");
     QRegularExpressionMatch versionMatch = versionRx.match(versionStr);
     QByteArray cleanVersion = versionMatch.hasMatch() 
         ? versionMatch.captured(1).toLatin1() 
@@ -38,19 +42,42 @@ DownloadStatsTelemetry::DownloadStatsTelemetry(const QByteArray &url, const QByt
             +"&imagerLocale="+QUrl::toPercentEncoding(embedded ? imagerLang : locale.name());
 #ifdef Q_OS_LINUX
     QFile f("/proc/cpuinfo");
-    f.open(f.ReadOnly);
-    QByteArray cpuinfo = f.readAll();
-    f.close();
+    if (f.open(f.ReadOnly)) {
+        QByteArray cpuinfo = f.readAll();
+        f.close();
 
-    if (cpuinfo.contains("Raspberry Pi")) {
-        static QRegularExpression rx("Revision[ \t]*: ([0-9a-f]+)");
-        QRegularExpressionMatch m = rx.match(cpuinfo);
-        if (m.hasMatch())
-        {
-            _postfields += "&imagerPiRevision="+QUrl::toPercentEncoding(m.captured(1));
+        if (cpuinfo.contains("Raspberry Pi")) {
+            static QRegularExpression rx("Revision[ \t]*: ([0-9a-f]+)");
+            QRegularExpressionMatch m = rx.match(cpuinfo);
+            if (m.hasMatch())
+            {
+                _postfields += "&imagerPiRevision="+QUrl::toPercentEncoding(m.captured(1));
+            }
         }
     }
 #endif
+}
+
+DownloadStatsTelemetry::~DownloadStatsTelemetry()
+{
+    // QThread's destructor calls qFatal() if the thread is still running, so
+    // a telemetry POST still in flight when the owning ImageWriter goes away
+    // takes the whole process down with it. That is reachable on any quit
+    // that follows a download, and on the error paths where the report is
+    // sent and the writer is torn down immediately afterwards.
+    //
+    // The request is a single curl_easy_perform() on the FireAndForget
+    // profile, so it is already short-timeout bounded; waiting is normally
+    // instant. If it somehow is not, killing one fire-and-forget telemetry
+    // thread is a better outcome than aborting.
+    if (!isRunning())
+        return;
+
+    if (wait(10000))
+        return;
+
+    terminate();
+    wait(2000);
 }
 
 void DownloadStatsTelemetry::run()

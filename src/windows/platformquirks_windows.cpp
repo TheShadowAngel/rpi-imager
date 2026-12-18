@@ -4,21 +4,34 @@
  */
 
 #include "../platformquirks.h"
+#include "diskpart_util.h"
+#include "virtual_disk.h"
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00  // Windows 10 or later
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winioctl.h>
+#include <virtdisk.h>
 #include <wbemidl.h>
 #include <oleauto.h>
 #include <iphlpapi.h>
+#include <cfgmgr32.h>
 #include <string>
+#include <vector>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <iostream>
 #include <QProcess>
+#include <QDebug>
+#include <QFont>
+#include <QFontDatabase>
+#include <QString>
+#include <QFile>
+#include <QProcessEnvironment>
+#include <QDir>
 
 namespace {
     // Network monitoring state
@@ -59,6 +72,24 @@ namespace {
 }
 
 namespace PlatformQuirks {
+
+// Whether an adapter name is one of NVIDIA's.
+//
+// The answer decides whether QSG_RHI_PREFER_SOFTWARE_RENDERER is set, so a
+// name read wrongly is either a window that does not draw or a machine put on
+// the software renderer for nothing. Matched on the marketing names as well as
+// the vendor, because that is how the controller reports itself.
+static bool isNvidiaAdapterName(const std::string &deviceName) {
+    std::string lower = deviceName;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+
+    for (const char *needle : {"nvidia", "geforce", "quadro", "tesla", "rtx", "gtx"}) {
+        if (lower.find(needle) != std::string::npos)
+            return true;
+    }
+    return false;
+}
 
 static bool hasNvidiaGraphicsCard() {
     HRESULT hres;
@@ -180,17 +211,7 @@ static bool hasNvidiaGraphicsCard() {
             std::string deviceName(len - 1, 0);
             WideCharToMultiByte(CP_UTF8, 0, vtProp.bstrVal, -1, &deviceName[0], len, nullptr, nullptr);
             
-            // Convert to lowercase for case-insensitive comparison
-            std::string lowerDeviceName = deviceName;
-            std::transform(lowerDeviceName.begin(), lowerDeviceName.end(), lowerDeviceName.begin(), ::tolower);
-            
-            // Check if this is an NVIDIA device (case-insensitive)
-            if (lowerDeviceName.find("nvidia") != std::string::npos || 
-                lowerDeviceName.find("geforce") != std::string::npos ||
-                lowerDeviceName.find("quadro") != std::string::npos ||
-                lowerDeviceName.find("tesla") != std::string::npos ||
-                lowerDeviceName.find("rtx") != std::string::npos ||
-                lowerDeviceName.find("gtx") != std::string::npos) {
+            if (isNvidiaAdapterName(deviceName)) {
                 foundNvidia = true;
             }
         }
@@ -205,6 +226,70 @@ static bool hasNvidiaGraphicsCard() {
     CoUninitialize();
 
     return foundNvidia;
+}
+
+// Qt 6.11 defaults to DirectWrite on Windows, which corrupts uppercase button
+// text on some systems (https://github.com/raspberrypi/rpi-imager/issues/1648).
+// Force the cross-platform FreeType engine before QGuiApplication starts.
+static QByteArray ensureWindowsFreeTypeFontEngine()
+{
+    static constexpr char kFreeTypeArg[] = "fontengine=freetype";
+    QByteArray platform = qgetenv("QT_QPA_PLATFORM");
+
+    if (platform.isEmpty()) {
+        return QByteArrayLiteral("windows:") + kFreeTypeArg;
+    }
+
+    if (platform.contains(kFreeTypeArg)) {
+        return platform;
+    }
+
+    const int fontEngineIdx = platform.indexOf("fontengine=");
+    if (fontEngineIdx >= 0) {
+        const int commaIdx = platform.indexOf(',', fontEngineIdx);
+        platform.remove(fontEngineIdx,
+                        (commaIdx < 0 ? platform.size() : commaIdx) - fontEngineIdx);
+        if (platform.endsWith(',')) {
+            platform.chop(1);
+        }
+    }
+
+    if (!platform.contains(':')) {
+        if (platform == "windows") {
+            platform = QByteArrayLiteral("windows:");
+        } else {
+            platform = QByteArrayLiteral("windows:") + platform;
+        }
+    }
+
+    if (!platform.endsWith(':') && !platform.endsWith(',')) {
+        platform += ',';
+    }
+
+    return platform + kFreeTypeArg;
+}
+
+static QString windowsFontEngineFromPlatformArgs(const QByteArray &platformArgs)
+{
+    const QString args = QString::fromLatin1(platformArgs);
+    const int idx = args.indexOf(QStringLiteral("fontengine="), Qt::CaseInsensitive);
+    if (idx < 0) {
+        if (args.contains(QStringLiteral("nodirectwrite"), Qt::CaseInsensitive)) {
+            return QStringLiteral("gdi");
+        }
+        return QStringLiteral("directwrite (default)");
+    }
+
+    const int start = idx + QStringLiteral("fontengine=").size();
+    int end = args.indexOf(QLatin1Char(','), start);
+    if (end < 0) {
+        end = args.size();
+    }
+    return args.mid(start, end - start);
+}
+
+WindowIconSource windowIconSource() {
+    return {QString(), QStringLiteral(":/icons/rpi-imager.ico")};
 }
 
 void applyQuirks() {
@@ -223,6 +308,9 @@ void applyQuirks() {
     if (hasNvidiaGraphicsCard()) {
         SetEnvironmentVariableA("QSG_RHI_PREFER_SOFTWARE_RENDERER", "1");
     }
+
+    const QByteArray fontPlatform = ensureWindowsFreeTypeFontEngine();
+    qputenv("QT_QPA_PLATFORM", fontPlatform);
 
     // make imager single instance because of rpi-connect callback server
     // will be automatically released once the process exits cleanly or crashes
@@ -296,6 +384,11 @@ bool hasNetworkConnectivity() {
 bool isNetworkReady() {
     // On Windows, no special time sync check needed - system time is reliable
     return hasNetworkConnectivity();
+}
+
+void setClockFloor(long long epochSecs) {
+    // The system keeps its own time here, so there is nothing to hold back.
+    (void)epochSecs;
 }
 
 void startNetworkMonitoring(NetworkStatusCallback callback) {
@@ -441,6 +534,21 @@ bool launchDetached(const QString& program, const QStringList& arguments) {
     return QProcess::startDetached(program, arguments);
 }
 
+bool openUrlExternally(const QUrl& url) {
+    // Deliberately decline native launching: invoking the URL via cmd /c start
+    // would pass it through the shell, letting metacharacters (&, |, ...) run
+    // arbitrary commands. The caller falls back to QDesktopServices::openUrl,
+    // which opens the URL safely on Windows.
+    Q_UNUSED(url);
+    return false;
+}
+
+bool registerUriScheme() {
+    // The rpi-imager:// scheme association is written to the registry by the
+    // installer at install time, so there is nothing to do at runtime.
+    return true;
+}
+
 bool runElevatedPolicyInstaller() {
     return false;
 }
@@ -475,6 +583,39 @@ bool isScrollInverted(bool qtInvertedFlag) {
     return scrollDirection == 0;
 }
 
+bool prefersReducedMotion() {
+    // Windows Settings > Accessibility > Visual effects > Animation effects
+    // SPI_GETCLIENTAREAANIMATION reflects the "Show animations in Windows" toggle.
+    BOOL animationsEnabled = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0);
+    return !animationsEnabled;
+}
+
+// The 64-bit system directory, whichever name reaches it from here.
+//
+// SysNative is the WOW64 alias a 32-bit process uses to get past the
+// redirection that points System32 at SysWOW64; it does not exist at all for
+// a 64-bit process. The shipping build is 64-bit, so the only path ever tried
+// was one that was never there: hasSshKeyGen() answered no on every 64-bit
+// Windows and generating a key did nothing at all.
+//
+// Both are tried, in the order that suits the common case, and the one that
+// is actually there wins.
+QString sshKeyGenPath() {
+    const QString windir = QDir::fromNativeSeparators(
+        QProcessEnvironment::systemEnvironment().value(QStringLiteral("windir")));
+    if (windir.isEmpty())
+        return {};
+
+    for (const QString& systemDir : {QStringLiteral("System32"), QStringLiteral("SysNative")}) {
+        const QString candidate =
+            windir + QLatin1Char('/') + systemDir + QStringLiteral("/OpenSSH/ssh-keygen.exe");
+        if (QFile::exists(candidate))
+            return candidate;
+    }
+    return {};
+}
+
 QString getWriteDevicePath(const QString& devicePath) {
     // Windows uses PhysicalDrive paths which don't have a raw device equivalent.
     // Direct I/O is controlled via FILE_FLAG_NO_BUFFERING, not device path.
@@ -484,6 +625,408 @@ QString getWriteDevicePath(const QString& devicePath) {
 QString getEjectDevicePath(const QString& devicePath) {
     // No path transformation needed on Windows.
     return devicePath;
+}
+
+// Helper to extract device number from PhysicalDrive path
+// Defined outside anonymous namespace for test API access
+static int parseDeviceNumberImpl(const QString& device) {
+    // Expected format: \\.\PhysicalDriveN
+    QByteArray deviceBytes = device.toLower().toUtf8();
+    const char* deviceStr = deviceBytes.constData();
+    
+    int deviceId = -1;
+    
+    // Try to parse as \\.\PhysicalDriveN
+    if (sscanf(deviceStr, "\\\\.\\physicaldrive%d", &deviceId) == 1) {
+        return deviceId;
+    }
+    // Also accept //./PhysicalDriveN (forward slashes)
+    if (sscanf(deviceStr, "//./physicaldrive%d", &deviceId) == 1) {
+        return deviceId;
+    }
+    
+    return -1;
+}
+
+namespace {
+    // Get device number from volume handle
+    ULONG getDeviceNumberFromHandle(HANDLE volume) {
+        STORAGE_DEVICE_NUMBER storageDeviceNumber;
+        DWORD bytesReturned;
+        
+        if (!DeviceIoControl(volume, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                            NULL, 0,
+                            &storageDeviceNumber, sizeof(storageDeviceNumber),
+                            &bytesReturned, NULL)) {
+            return ULONG_MAX;
+        }
+        return storageDeviceNumber.DeviceNumber;
+    }
+    
+    // Lock a volume for exclusive access
+    bool lockVolume(HANDLE volume) {
+        DWORD bytesReturned;
+        for (int tries = 0; tries < 20; tries++) {
+            if (DeviceIoControl(volume, FSCTL_LOCK_VOLUME,
+                              NULL, 0, NULL, 0,
+                              &bytesReturned, NULL)) {
+                return true;
+            }
+            Sleep(500);
+        }
+        return false;
+    }
+    
+    // Unlock a volume
+    bool unlockVolume(HANDLE volume) {
+        DWORD bytesReturned;
+        return DeviceIoControl(volume, FSCTL_UNLOCK_VOLUME,
+                              NULL, 0, NULL, 0,
+                              &bytesReturned, NULL) != FALSE;
+    }
+    
+    // Dismount a volume (flush and invalidate)
+    bool dismountVolume(HANDLE volume) {
+        DWORD bytesReturned;
+        return DeviceIoControl(volume, FSCTL_DISMOUNT_VOLUME,
+                              NULL, 0, NULL, 0,
+                              &bytesReturned, NULL) != FALSE;
+    }
+    
+    // Check if volume is mounted
+    bool isVolumeMounted(HANDLE volume) {
+        DWORD bytesReturned;
+        return DeviceIoControl(volume, FSCTL_IS_VOLUME_MOUNTED,
+                              NULL, 0, NULL, 0,
+                              &bytesReturned, NULL) != FALSE;
+    }
+    
+    // Eject media from volume (card, not reader!)
+    bool ejectMedia(HANDLE volume) {
+        DWORD bytesReturned;
+        
+        // First, allow media removal
+        PREVENT_MEDIA_REMOVAL buffer;
+        buffer.PreventMediaRemoval = FALSE;
+        DeviceIoControl(volume, IOCTL_STORAGE_MEDIA_REMOVAL,
+                       &buffer, sizeof(buffer),
+                       NULL, 0, &bytesReturned, NULL);
+        
+        // Then eject the media - this ejects the CARD, not the card reader!
+        // This is the key fix: IOCTL_STORAGE_EJECT_MEDIA ejects the removable media
+        // (the SD card) while leaving the card reader attached to the system.
+        for (int tries = 0; tries < 5; tries++) {
+            if (tries > 0) {
+                Sleep(500);
+            }
+            if (DeviceIoControl(volume, IOCTL_STORAGE_EJECT_MEDIA,
+                               NULL, 0, NULL, 0,
+                               &bytesReturned, NULL)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    
+    // Process a single drive letter: unmount/eject if it belongs to our device.
+    // `ejected` reports whether the medium actually left: a dismounted volume
+    // whose reader refuses the eject still returns Success.
+    PlatformQuirks::DiskResult processDriveLetter(TCHAR driveLetter, ULONG targetDeviceNumber, bool doEject,
+                                                  bool* ejected = nullptr) {
+        // Open volume handle
+        TCHAR volumePath[8];
+        swprintf_s(volumePath, 8, L"\\\\.\\%c:", driveLetter);
+        
+        HANDLE volume = CreateFileW(volumePath,
+                                    GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, 0, NULL);
+        
+        if (volume == INVALID_HANDLE_VALUE) {
+            // Can't open - might not exist or no permissions
+            return PlatformQuirks::DiskResult::Success;  // Skip this letter
+        }
+        
+        // Check if this volume belongs to our target device
+        ULONG volumeDeviceNumber = getDeviceNumberFromHandle(volume);
+        if (volumeDeviceNumber != targetDeviceNumber) {
+            CloseHandle(volume);
+            return PlatformQuirks::DiskResult::Success;  // Not our device
+        }
+        
+        qDebug() << "processDriveLetter:" << QString(QChar(driveLetter)) << "belongs to device" << targetDeviceNumber;
+        
+        // Check if mounted
+        if (!isVolumeMounted(volume)) {
+            qDebug() << "processDriveLetter:" << QString(QChar(driveLetter)) << "not mounted";
+            CloseHandle(volume);
+            return PlatformQuirks::DiskResult::Success;
+        }
+        
+        // Lock the volume
+        if (!lockVolume(volume)) {
+            qDebug() << "processDriveLetter: couldn't lock" << QString(QChar(driveLetter));
+            CloseHandle(volume);
+            return PlatformQuirks::DiskResult::Busy;
+        }
+        
+        // Dismount the volume
+        if (!dismountVolume(volume)) {
+            qDebug() << "processDriveLetter: couldn't dismount" << QString(QChar(driveLetter));
+            unlockVolume(volume);
+            CloseHandle(volume);
+            return PlatformQuirks::DiskResult::Error;
+        }
+        
+        // If ejecting, eject the media
+        if (doEject) {
+            const bool mediaEjected = ejectMedia(volume);
+            if (ejected)
+                *ejected = mediaEjected;
+            if (!mediaEjected) {
+                qDebug() << "processDriveLetter: couldn't eject media from" << QString(QChar(driveLetter));
+                // Not fatal - volume is still dismounted
+            }
+        }
+        
+        unlockVolume(volume);
+        CloseHandle(volume);
+        
+        qDebug() << "processDriveLetter: successfully processed" << QString(QChar(driveLetter));
+        return PlatformQuirks::DiskResult::Success;
+    }
+}
+
+DiskResult unmountDisk(const QString& device) {
+    int deviceNumber = parseDeviceNumberImpl(device);
+    if (deviceNumber < 0) {
+        qDebug() << "unmountDisk: invalid device path" << device;
+        return DiskResult::InvalidDrive;
+    }
+    
+    qDebug() << "unmountDisk: processing device" << deviceNumber;
+    
+    // Get all logical drives
+    DWORD drivesMask = GetLogicalDrives();
+    if (drivesMask == 0) {
+        qDebug() << "unmountDisk: couldn't get logical drives";
+        return DiskResult::Error;
+    }
+    
+    // Process each drive letter
+    TCHAR driveLetter = L'A';
+    DiskResult result = DiskResult::Success;
+    
+    while (drivesMask) {
+        if (drivesMask & 1) {
+            DiskResult letterResult = processDriveLetter(driveLetter, deviceNumber, false);
+            if (letterResult != DiskResult::Success && result == DiskResult::Success) {
+                result = letterResult;  // Remember first error
+            }
+        }
+        driveLetter++;
+        drivesMask >>= 1;
+    }
+    
+    return result;
+}
+
+DiskResult refreshDiskView(const QString& device) {
+    auto result = DiskpartUtil::rescanDisk(device.toUtf8());
+    if (result.success) {
+        return DiskResult::Success;
+    }
+    // rescanDisk returns success for paths it doesn't recognise as physical
+    // drives, so a failure here is a genuine IOCTL error.
+    qDebug() << "refreshDiskView: rescan failed for" << device << "-" << result.errorMessage;
+    return DiskResult::Error;
+}
+
+DiskResult ejectDisk(const QString& device) {
+    int deviceNumber = parseDeviceNumberImpl(device);
+    if (deviceNumber < 0) {
+        qDebug() << "ejectDisk: invalid device path" << device;
+        return DiskResult::InvalidDrive;
+    }
+
+    qDebug() << "ejectDisk: ejecting device" << deviceNumber;
+
+    // A virtual disk is not removable media, so IOCTL_STORAGE_EJECT_MEDIA has
+    // nothing to act on and fails -- after the volumes below have already been
+    // dismounted. That left the disk attached with nothing mounted: Explorer
+    // showed no volumes, the imager still listed the drive, and attaching the
+    // file again failed because it was never detached, which reads as a
+    // corrupt image. Detaching is what ejecting one means.
+    const std::wstring backingFile =
+        rpi_imager::virtual_disk::backingFile(static_cast<ULONG>(deviceNumber));
+    if (!backingFile.empty()) {
+        qDebug() << "ejectDisk: device" << deviceNumber << "is a virtual disk backed by"
+                 << QString::fromStdWString(backingFile);
+        unmountDisk(device);
+        DWORD detachError = 0;
+        if (rpi_imager::virtual_disk::detach(backingFile, detachError))
+            return DiskResult::Success;
+        // Left attached rather than stranded: the volumes are back in a
+        // moment when Windows rescans, and the user can detach it themselves.
+        qDebug() << "ejectDisk: could not detach the virtual disk, error" << detachError;
+        return DiskResult::Error;
+    }
+
+    // Get all logical drives
+    DWORD drivesMask = GetLogicalDrives();
+    if (drivesMask == 0) {
+        qDebug() << "ejectDisk: couldn't get logical drives";
+        return DiskResult::Error;
+    }
+    
+    // Process each drive letter with eject. A letter on another disk also
+    // returns Success, so only the medium leaving counts as an eject.
+    TCHAR driveLetter = L'A';
+    DiskResult result = DiskResult::Success;
+    bool ejectedAny = false;
+
+    while (drivesMask) {
+        if (drivesMask & 1) {
+            bool letterEjected = false;
+            DiskResult letterResult = processDriveLetter(driveLetter, deviceNumber, true,
+                                                         &letterEjected);
+            ejectedAny = ejectedAny || letterEjected;
+            if (letterResult != DiskResult::Success && result == DiskResult::Success) {
+                result = letterResult;  // Remember first error
+            }
+        }
+        driveLetter++;
+        drivesMask >>= 1;
+    }
+
+    // Nothing ejected through a volume, as after a raw write: try the physical drive
+    if (!ejectedAny) {
+        QString physicalPath = QString("\\\\.\\PhysicalDrive%1").arg(deviceNumber);
+        HANDLE physicalDrive = CreateFileW(
+            reinterpret_cast<LPCWSTR>(physicalPath.utf16()),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            NULL, OPEN_EXISTING, 0, NULL);
+        
+        if (physicalDrive != INVALID_HANDLE_VALUE) {
+            qDebug() << "ejectDisk: attempting direct eject on physical drive";
+            if (ejectMedia(physicalDrive)) {
+                qDebug() << "ejectDisk: direct eject succeeded";
+                ejectedAny = true;
+            }
+            CloseHandle(physicalDrive);
+        }
+    }
+
+    // A fixed reader refuses to eject. Its volumes are dismounted, but saying
+    // it was ejected would tell the user it is safe to pull while Windows
+    // still has the disk.
+    if (result == DiskResult::Success && !ejectedAny) {
+        qDebug() << "ejectDisk: the device refused to eject";
+        return DiskResult::Error;
+    }
+    return result;
+}
+
+// Test API for unit testing internal functions
+#ifdef PLATFORMQUIRKS_ENABLE_TEST_API
+namespace TestAPI {
+    int parseDeviceNumber(const QString& device) {
+        return parseDeviceNumberImpl(device);
+    }
+    // What the platform string becomes before QGuiApplication reads it. The
+    // rule it enforces is what keeps uppercase button text legible (#1648),
+    // and it has to survive whatever the user already had in QT_QPA_PLATFORM.
+    QByteArray freeTypePlatformArgs() {
+        return ensureWindowsFreeTypeFontEngine();
+    }
+    QString fontEngineFromPlatformArgs(const QByteArray &platformArgs) {
+        return windowsFontEngineFromPlatformArgs(platformArgs);
+    }
+    bool nvidiaAdapterName(const std::string &deviceName) {
+        return isNvidiaAdapterName(deviceName);
+    }
+    // The WMI query itself. Read-only, and the answer depends on the machine,
+    // so a case can only ask that it answers rather than what it answers.
+    bool queryNvidiaPresent() {
+        return hasNvidiaGraphicsCard();
+    }
+}
+#endif
+
+qreal detectTextScaleFactor()
+{
+    // Windows "Make text bigger" accessibility setting affects the system font
+    // size. Detect this by comparing to the default 9pt (Segoe UI).
+    QFont systemFont = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
+    qreal systemPointSize = systemFont.pointSizeF();
+    if (systemPointSize > 0) {
+        const qreal baseline = 9.0;  // Windows default: 9pt Segoe UI
+        qreal factor = systemPointSize / baseline;
+        if (factor >= 0.5 && factor <= 3.0 && qAbs(factor - 1.0) > 0.05) {
+            qDebug() << "Text scale factor from system font:" << factor
+                     << "(system font:" << systemFont.family() << systemPointSize << "pt)";
+            return factor;
+        }
+    }
+    return 1.0;
+}
+
+qreal fontDpiCorrection()
+{
+    return 72.0 / 96.0;
+}
+
+void logFontEngine()
+{
+    const QByteArray platform = qgetenv("QT_QPA_PLATFORM");
+    qDebug() << "Font engine:" << windowsFontEngineFromPlatformArgs(platform)
+             << "(QT_QPA_PLATFORM =" << platform << ")";
+}
+
+} // namespace PlatformQuirks
+
+namespace PlatformQuirks {
+
+bool canReadFile(const QString &path)
+{
+    QFile probe(path);
+    return probe.open(QIODevice::ReadOnly);
+}
+
+bool isUsbDeviceWithoutDriver(quint16 vendorId, quint16 productId)
+{
+    const ULONG filter = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    ULONG length = 0;
+    if (CM_Get_Device_ID_List_SizeW(&length, L"USB", filter) != CR_SUCCESS || length == 0)
+        return false;
+    std::vector<wchar_t> ids(length);
+    if (CM_Get_Device_ID_ListW(L"USB", ids.data(), length, filter) != CR_SUCCESS)
+        return false;
+
+    // A composite device's interfaces carry "&MI_nn" after the IDs.
+    const QString wanted = QStringLiteral("USB\\VID_%1&PID_%2")
+        .arg(vendorId, 4, 16, QLatin1Char('0'))
+        .arg(productId, 4, 16, QLatin1Char('0'));
+    for (const wchar_t *id = ids.data(); *id; id += wcslen(id) + 1) {
+        const QString instance = QString::fromWCharArray(id);
+        if (!instance.startsWith(wanted, Qt::CaseInsensitive))
+            continue;
+        const QChar next = instance.size() > wanted.size() ? instance.at(wanted.size()) : QChar();
+        if (next != QLatin1Char('\\') && next != QLatin1Char('&'))
+            continue;
+
+        DEVINST node = 0;
+        ULONG status = 0;
+        ULONG problem = 0;
+        if (CM_Locate_DevNodeW(&node, const_cast<DEVINSTID_W>(id), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS
+            || CM_Get_DevNode_Status(&status, &problem, node, 0) != CR_SUCCESS)
+            continue;
+        if ((status & DN_HAS_PROBLEM)
+            && (problem == CM_PROB_FAILED_INSTALL || problem == CM_PROB_NOT_CONFIGURED))
+            return true;
+    }
+    return false;
 }
 
 } // namespace PlatformQuirks

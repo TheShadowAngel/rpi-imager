@@ -6,6 +6,7 @@
 #include "file_operations_macos.h"
 #include "macfile.h"
 
+
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -29,6 +30,9 @@ using rpi_imager::TimeoutDefaults::kSyncFsyncTimeoutSeconds;
 using rpi_imager::TimeoutDefaults::kMinAsyncQueueDepth;
 
 namespace rpi_imager {
+
+// Forward declaration — defined at bottom of file
+FileOperations::DeviceIOLimits QueryPlatformDeviceIOLimits(const std::string& path);
 
 // Use the common logging function from file_operations.cpp
 static void Log(const std::string& msg) {
@@ -103,6 +107,7 @@ void MacOSFileOperations::InitAsyncIO() {
     async_write_offset_ = 0;
     pending_writes_.store(0);
     cancelled_.store(false);
+    discard_queued_.store(false);
     first_async_error_.store(FileError::kSuccess);
     Log("Initialized async I/O with queue depth " + std::to_string(async_queue_depth_));
   }
@@ -111,15 +116,74 @@ void MacOSFileOperations::InitAsyncIO() {
 void MacOSFileOperations::CleanupAsyncIO() {
   // Wait for pending writes before cleanup
   WaitForPendingWrites();
-  
+
+  // ...and again, because a cancelled wait gives up at its emergency timeout
+  // with blocks still holding semaphore slots and touching this object.
+  if (pending_writes_.load() > 0) {
+    constexpr auto kDrainLimit = std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + kDrainLimit;
+    std::unique_lock<std::mutex> lock(completion_mutex_);
+    completion_cv_.wait_until(lock, deadline,
+                              [this] { return pending_writes_.load() == 0; });
+  }
+
   if (queue_semaphore_ != nullptr) {
-    dispatch_release(queue_semaphore_);
+    if (pending_writes_.load() == 0) {
+      dispatch_release(queue_semaphore_);
+    } else {
+      // Still not drained. Leaking one semaphore costs a few bytes for the
+      // life of the process; releasing this one would take the process with
+      // it, and take the user's cancelled write with that.
+      Log("CleanupAsyncIO: " + std::to_string(pending_writes_.load()) +
+          " write(s) still in flight after draining; leaking the queue "
+          "semaphore rather than tripping libdispatch");
+    }
     queue_semaphore_ = nullptr;
   }
   if (async_queue_ != nullptr) {
     dispatch_release(async_queue_);
     async_queue_ = nullptr;
   }
+}
+
+// Direct I/O, the transfer limits and the block size, for a device fd however
+// it was obtained.
+FileError MacOSFileOperations::FinishOpeningDevice() {
+  // Enable direct I/O via F_NOCACHE for block devices
+  // This bypasses the unified buffer cache for:
+  // 1. Better performance by avoiding double-buffering
+  // 2. More accurate verification (reads from actual device, not cache)
+  // 3. Reduced memory pressure on the system
+  if (!EnableDirectIO()) {
+    std::cout << "Warning: Could not enable direct I/O, continuing with buffered I/O" << std::endl;
+  }
+
+  // Query device I/O limits via ioctl now that we have an open fd.
+  // DKIOCGETMAXBYTECOUNTWRITE returns the maximum single write size the driver accepts.
+#ifdef DKIOCGETMAXBYTECOUNTWRITE
+  {
+    uint64_t maxWriteBytes = 0;
+    if (ioctl(fd_, DKIOCGETMAXBYTECOUNTWRITE, &maxWriteBytes) == 0 && maxWriteBytes > 0) {
+      device_io_limits_.max_transfer_bytes = static_cast<size_t>(maxWriteBytes);
+      std::cout << "Device max write transfer: " << maxWriteBytes << " bytes" << std::endl;
+    }
+  }
+#endif
+  // Cache the logical block size so the alignment fix-up doesn't ioctl on
+  // every write. /dev/rdisk* requires pwrite/pread lengths to be a multiple
+  // of this value.
+  {
+    uint32_t bs = 512;
+    if (ioctl(fd_, DKIOCGETBLOCKSIZE, &bs) == 0 && bs > 0) {
+      logical_block_size_ = bs;
+    }
+    tail_bytes_.reserve(logical_block_size_);
+  }
+  // macOS doesn't expose queue depth directly; leave suggested_queue_depth as 0
+
+  std::cout << "Successfully opened device, fd=" << fd_
+            << (using_direct_io_ ? " (direct I/O enabled)" : " (buffered I/O)") << std::endl;
+  return FileError::kSuccess;
 }
 
 FileError MacOSFileOperations::OpenDevice(const std::string& path) {
@@ -130,6 +194,24 @@ FileError MacOSFileOperations::OpenDevice(const std::string& path) {
   // For raw device access on macOS, we need to use the authorization mechanism
   // Similar to how MacFile::authOpen() works
   if (isBlockDevice) {
+    // Ask the kernel before asking the user. A node this user can already
+    // write to -- one hdiutil attached, or a card whose permissions allow it
+    // -- needs no authorisation, and prompting for it is a dialog the user
+    // has to dismiss to get what they already had. Only a refusal is worth
+    // escalating: ENOENT or ENXIO means there is nothing there to authorise.
+    int direct = ::open(path.c_str(), O_RDWR);
+    if (direct < 0 && errno != EACCES && errno != EPERM) {
+      last_error_code_ = errno;
+      std::cout << "Device open failed, errno=" << errno << std::endl;
+      return FileError::kOpenError;
+    }
+    if (direct >= 0) {
+      std::cout << "Device opened directly, no authorization needed" << std::endl;
+      fd_ = direct;
+      current_path_ = path;
+      return FinishOpeningDevice();
+    }
+
     std::cout << "Device path detected, using macOS authorization..." << std::endl;
     
     // Create a MacFile instance to handle authorization
@@ -166,20 +248,9 @@ FileError MacOSFileOperations::OpenDevice(const std::string& path) {
     fd_ = duplicated_fd;
     current_path_ = path;
     
-    // Enable direct I/O via F_NOCACHE for block devices
-    // This bypasses the unified buffer cache for:
-    // 1. Better performance by avoiding double-buffering
-    // 2. More accurate verification (reads from actual device, not cache)
-    // 3. Reduced memory pressure on the system
-    if (!EnableDirectIO()) {
-      std::cout << "Warning: Could not enable direct I/O, continuing with buffered I/O" << std::endl;
-    }
-    
-    std::cout << "Successfully opened device with authorization, fd=" << fd_ 
-              << (using_direct_io_ ? " (direct I/O enabled)" : " (buffered I/O)") << std::endl;
-    return FileError::kSuccess;
+    return FinishOpeningDevice();
   }
-  
+
   // For regular files, use standard POSIX open
   return OpenInternal(path.c_str(), O_RDWR);
 }
@@ -212,14 +283,14 @@ FileError MacOSFileOperations::WriteAtOffset(
     return FileError::kOpenError;
   }
 
-  if (lseek(fd_, static_cast<off_t>(offset), SEEK_SET) == -1) {
-    std::cout << "WriteAtOffset: lseek failed, offset=" << offset << ", errno=" << errno << std::endl;
-    return FileError::kSeekError;
-  }
-
+  // Random-access write: pwrite() so this leaves both the fd position and the
+  // sequential cursor (async_write_offset_) alone. Seeking here would move
+  // f_pos out from under ReadSequential() while leaving the cursor behind, so
+  // the two would disagree about where "here" is.
   std::size_t bytes_written = 0;
   while (bytes_written < size) {
-    ssize_t result = write(fd_, data + bytes_written, size - bytes_written);
+    ssize_t result = pwrite(fd_, data + bytes_written, size - bytes_written,
+                            static_cast<off_t>(offset + bytes_written));
     if (result <= 0) {
       std::cout << "WriteAtOffset: write failed, bytes_written=" << bytes_written << ", errno=" << errno << std::endl;
       return FileError::kWriteError;
@@ -276,7 +347,12 @@ FileError MacOSFileOperations::GetSize(std::uint64_t& size) {
 FileError MacOSFileOperations::Close() {
   // Wait for any pending async writes
   WaitForPendingWrites();
-  
+
+  // Commit any residual unaligned tail via RMW so the on-disk image
+  // is complete before fd close. Best-effort - log but don't surface,
+  // matching the rest of Close()'s error handling.
+  if (fd_ >= 0) (void)FlushAlignTail();
+
   if (fd_ >= 0) {
     if (close(fd_) != 0) {
       fd_ = -1;
@@ -312,33 +388,106 @@ FileError MacOSFileOperations::OpenInternal(const char* path, int flags, mode_t 
   return FileError::kSuccess;
 }
 
+// Aligned-pwrite wrapper for /dev/rdisk* sessions. macOS raw block
+// devices reject pwrite() with EINVAL when the length isn't a multiple
+// of the logical block size. libarchive's zstd decompressor emits
+// chunks of arbitrary length so we coalesce unaligned residue into a
+// per-instance tail and only emit aligned pwrites. The trailing partial
+// block is committed via FlushAlignTail() called from Flush /
+// ForceSync / Close.
+ssize_t MacOSFileOperations::PwriteAligned(const std::uint8_t* data,
+                                              std::size_t size,
+                                              std::uint64_t offset) {
+  const std::size_t BS = logical_block_size_;
+  std::lock_guard<std::mutex> lk(tail_mutex_);
+
+  std::vector<std::uint8_t> effective;
+  std::uint64_t effective_offset;
+
+  if (!tail_bytes_.empty() &&
+      offset == tail_offset_ + tail_bytes_.size()) {
+    effective.reserve(tail_bytes_.size() + size);
+    effective.insert(effective.end(), tail_bytes_.begin(), tail_bytes_.end());
+    effective.insert(effective.end(), data, data + size);
+    effective_offset = tail_offset_;
+    tail_bytes_.clear();
+  } else if (!tail_bytes_.empty()) {
+    // Non-contiguous offset: RMW the orphaned tail first to keep the
+    // on-disk image consistent (rare; happens after Seek mid-stream).
+    std::vector<std::uint8_t> block(BS);
+    if (::pread(fd_, block.data(), BS, (off_t)tail_offset_) != (ssize_t)BS) {
+      return -1;
+    }
+    std::memcpy(block.data(), tail_bytes_.data(), tail_bytes_.size());
+    if (::pwrite(fd_, block.data(), BS, (off_t)tail_offset_) != (ssize_t)BS) {
+      return -1;
+    }
+    tail_bytes_.clear();
+    effective.assign(data, data + size);
+    effective_offset = offset;
+  } else {
+    effective.assign(data, data + size);
+    effective_offset = offset;
+  }
+
+  const std::size_t aligned_len = (effective.size() / BS) * BS;
+  const std::size_t residue = effective.size() - aligned_len;
+
+  if (aligned_len > 0) {
+    ssize_t wrote = ::pwrite(fd_, effective.data(), aligned_len,
+                              (off_t)effective_offset);
+    if (wrote < 0) return -1;
+    if ((std::size_t)wrote != aligned_len) {
+      // Short write - stash the unwritten remainder so a retry can
+      // pick it up.
+      std::size_t unwritten = aligned_len - (std::size_t)wrote;
+      tail_bytes_.assign(effective.begin() + wrote,
+                          effective.begin() + wrote + unwritten);
+      tail_offset_ = effective_offset + wrote;
+      return wrote - (ssize_t)(effective_offset - offset);
+    }
+  }
+
+  if (residue > 0) {
+    tail_bytes_.assign(effective.begin() + aligned_len, effective.end());
+    tail_offset_ = effective_offset + aligned_len;
+  }
+
+  return (ssize_t)size;  // logical bytes committed
+}
+
+int MacOSFileOperations::FlushAlignTail() {
+  std::lock_guard<std::mutex> lk(tail_mutex_);
+  if (tail_bytes_.empty()) return 0;
+  const std::size_t BS = logical_block_size_;
+  std::vector<std::uint8_t> block(BS);
+  if (::pread(fd_, block.data(), BS, (off_t)tail_offset_) != (ssize_t)BS) {
+    return -1;
+  }
+  std::memcpy(block.data(), tail_bytes_.data(), tail_bytes_.size());
+  if (::pwrite(fd_, block.data(), BS, (off_t)tail_offset_) != (ssize_t)BS) {
+    return -1;
+  }
+  tail_bytes_.clear();
+  return 0;
+}
+
 // Streaming I/O operations
 FileError MacOSFileOperations::WriteSequential(const std::uint8_t* data, std::size_t size) {
   if (!IsOpen()) {
     return FileError::kOpenError;
   }
 
-  std::size_t bytes_written = 0;
-  while (bytes_written < size) {
-    ssize_t result = write(fd_, data + bytes_written, size - bytes_written);
-    if (result <= 0) {
-      if (result == 0 || errno != EINTR) {
-        last_error_code_ = errno;
-        return FileError::kWriteError;
-      }
-      // EINTR - retry the write
-      continue;
-    }
-    bytes_written += static_cast<std::size_t>(result);
+  // Route via PwriteAligned to absorb unaligned chunk lengths from
+  // libarchive on /dev/rdisk*. async_write_offset_ tracks our logical
+  // file cursor (also updated by Seek()).
+  ssize_t r = PwriteAligned(data, size, async_write_offset_);
+  if (r < 0) {
+    last_error_code_ = errno;
+    return FileError::kWriteError;
   }
-
-  last_error_code_ = 0;
-  
-  // Update async_write_offset_ so Tell() returns correct position
-  // This is needed because Seek() sets async_write_offset_, and Tell()
-  // uses it if > 0. Without this update, Tell() would return a stale value.
   async_write_offset_ += size;
-  
+  last_error_code_ = 0;
   return FileError::kSuccess;
 }
 
@@ -347,13 +496,33 @@ FileError MacOSFileOperations::ReadSequential(std::uint8_t* data, std::size_t si
     return FileError::kOpenError;
   }
 
-  ssize_t result = read(fd_, data, size);
+  // Read via pread + alignment round-up so /dev/rdisk* accepts the
+  // request when size isn't a multiple of the block size.
+  const std::size_t BS = logical_block_size_;
+  const std::size_t aligned_size = ((size + BS - 1) / BS) * BS;
+  std::vector<std::uint8_t> buf;
+  void* dst;
+  if (aligned_size == size) {
+    dst = data;  // caller's buffer is already aligned-size; read straight in
+  } else {
+    buf.resize(aligned_size);
+    dst = buf.data();
+  }
+  ssize_t result = ::pread(fd_, dst, aligned_size, (off_t)async_write_offset_);
   if (result < 0) {
+    last_error_code_ = errno;
     bytes_read = 0;
     return FileError::kReadError;
   }
 
-  bytes_read = static_cast<std::size_t>(result);
+  // pread can return less than requested at end of device. Clamp the
+  // reported bytes_read to what the caller actually asked for.
+  std::size_t got = std::min<std::size_t>((std::size_t)result, size);
+  if (!buf.empty()) {
+    std::memcpy(data, buf.data(), got);
+  }
+  bytes_read = got;
+  async_write_offset_ += got;
   return FileError::kSuccess;
 }
 
@@ -367,6 +536,7 @@ FileError MacOSFileOperations::Seek(std::uint64_t position) {
   WaitForPendingWrites();
 
   if (lseek(fd_, static_cast<off_t>(position), SEEK_SET) == -1) {
+    last_error_code_ = errno;
     return FileError::kSeekError;
   }
 
@@ -397,8 +567,15 @@ FileError MacOSFileOperations::ForceSync() {
     return FileError::kOpenError;
   }
 
+  // Commit any residual unaligned tail via read-modify-write before
+  // the fsync so the on-disk image is complete at the sync point.
+  if (FlushAlignTail() != 0) {
+    return FileError::kSyncError;
+  }
+
   // Force filesystem sync using fsync - same logic as MacFile::forceSync()
   if (::fsync(fd_) != 0) {
+    last_error_code_ = errno;
     return FileError::kSyncError;
   }
 
@@ -410,8 +587,14 @@ FileError MacOSFileOperations::Flush() {
     return FileError::kOpenError;
   }
 
+  // Commit any residual unaligned tail via RMW before flushing.
+  if (FlushAlignTail() != 0) {
+    return FileError::kFlushError;
+  }
+
   // On macOS, use fsync for both flush and sync operations
   if (::fsync(fd_) != 0) {
+    last_error_code_ = errno;
     return FileError::kFlushError;
   }
 
@@ -546,17 +729,25 @@ FileError MacOSFileOperations::AsyncWriteSequential(const std::uint8_t* data, st
   pending_writes_.fetch_add(1);
   
   // Queue the async write using GCD
-  // Note: We use pwrite to write at a specific offset, allowing concurrent writes
+  // Note: We use PwriteAligned (not raw pwrite) so /dev/rdisk* accepts
+  // unaligned libarchive chunks; logical bytes-written equals `size`
+  // on success even when a partial block defers to FlushAlignTail.
   // Capture stats pointer for block - the base class's write_latency_stats_ is thread-safe
   rpi_imager::WriteLatencyStats* stats = &write_latency_stats_;
+  MacOSFileOperations* self = this;
   dispatch_async(async_queue_, ^{
-    ssize_t written = pwrite(fd_, data, size, static_cast<off_t>(write_offset));
+    // The queue is serial, so without this a cancel waits out every write
+    // queued ahead of the drain.
+    const bool discard = self->discard_queued_.load();
+    ssize_t written = discard ? 0 : self->PwriteAligned(data, size, write_offset);
     
     // Record completion latency (thread-safe via atomic operations)
     stats->recordCompletion(submit_time);
     
     FileError result = FileError::kSuccess;
-    if (written < 0 || static_cast<size_t>(written) != size) {
+    if (discard) {
+      result = FileError::kCancelled;
+    } else if (written < 0 || static_cast<size_t>(written) != size) {
       result = FileError::kWriteError;
       // Store first error
       FileError expected = FileError::kSuccess;
@@ -602,6 +793,7 @@ void MacOSFileOperations::CancelAsyncIO() {
   // Set cancellation flag - this will cause AsyncWriteSequential to return
   // immediately with kCancelled, and will unblock any semaphore waits
   cancelled_.store(true);
+  discard_queued_.store(true);
   
   // Wake up WaitForPendingWrites if blocked
   {
@@ -609,9 +801,9 @@ void MacOSFileOperations::CancelAsyncIO() {
     completion_cv_.notify_all();
   }
   
-  // Note: We can't cancel already-dispatched GCD blocks, but they will
-  // complete relatively quickly. The key is unblocking the semaphore wait
-  // in AsyncWriteSequential so the caller can respond to cancellation.
+  // Already-dispatched GCD blocks cannot be cancelled. WaitForPendingWrites()
+  // must still drain them before their buffers or dispatch resources are
+  // destroyed.
 }
 
 std::vector<FileOperations::PendingWriteInfo> MacOSFileOperations::GetPendingWritesSorted() const {
@@ -638,17 +830,20 @@ FileError MacOSFileOperations::WaitForPendingWrites() {
     return FileError::kSuccess;
   }
   
-  // Wait for pending writes to complete or be cancelled.
+  // Wait for every dispatched write and its callback to complete. Cancellation
+  // prevents new submissions, but GCD cannot cancel blocks already on the queue;
+  // returning early would let Close()/CleanupAsyncIO() destroy the file and
+  // semaphore while those blocks are still using them.
   // 
   // DESIGN: Stall detection is handled by WriteProgressWatchdog at the ImageWriter level.
-  // This function simply waits, responding to cancellation. We keep a very long safety-net
+  // This function simply drains the queue. We keep a very long safety-net
   // timeout (5 minutes) only as emergency fallback if cancellation somehow fails.
   constexpr int kEmergencyTimeoutMs = 300000;  // 5 minute emergency fallback
   constexpr int kPollIntervalMs = 500;
   int totalWaitMs = 0;
   
   std::unique_lock<std::mutex> lock(completion_mutex_);
-  while (pending_writes_.load() > 0 && !cancelled_.load()) {
+  while (pending_writes_.load() > 0) {
     auto result = completion_cv_.wait_for(lock, std::chrono::milliseconds(kPollIntervalMs));
     
     if (result == std::cv_status::timeout) {
@@ -660,6 +855,12 @@ FileError MacOSFileOperations::WaitForPendingWrites() {
         Log("WaitForPendingWrites: EMERGENCY timeout after " + std::to_string(totalWaitMs / 1000) + 
             "s with " + std::to_string(remaining) + " writes still pending - forcing sync fallback");
         
+        // Fallback would replay a cancelled job and zero the count under
+        // blocks still in flight.
+        if (cancelled_.load()) {
+          return FileError::kCancelled;
+        }
+
         lock.unlock();
         return AttemptSyncFallback();
       }
@@ -672,7 +873,7 @@ FileError MacOSFileOperations::WaitForPendingWrites() {
     }
   }
   
-  if (cancelled_.load() && pending_writes_.load() > 0) {
+  if (cancelled_.load()) {
     return FileError::kCancelled;
   }
   
@@ -714,7 +915,9 @@ FileError MacOSFileOperations::AttemptSyncFallback() {
     
     auto result = runWithTimeout(
         [this, &pw, &written]() {
-          written = pwrite(fd_, pw.data, pw.size, static_cast<off_t>(pw.offset));
+          // Sync-fallback replay path - same /dev/rdisk* alignment
+          // requirement; route through PwriteAligned.
+          written = PwriteAligned(pw.data, pw.size, pw.offset);
         },
         TimeoutConfig(kSyncWriteTimeoutSeconds)
             .withOnTimeout([this, &pw]() {
@@ -853,9 +1056,42 @@ void MacOSFileOperations::ReduceQueueDepthForRecovery(int newDepth) {
 
 // GetAsyncIOStats() inherited from FileOperations base class
 
+// macOS requires authorization to open block devices, so pre-open queries are not practical.
+// Device I/O limits are populated post-open via ioctl in OpenDevice() instead.
+FileOperations::DeviceIOLimits QueryPlatformDeviceIOLimits(const std::string& path) {
+  (void)path;
+  return {};
+}
+
+// Forward declaration: helper-routed FileOperations lives in xpc_file_operations.mm
+extern std::unique_ptr<FileOperations> CreateXpcFileOperations();
+
 // Platform-specific factory function implementation
+//
+// On macOS the privileged-helper path is the default: writes flow
+// through rpi-imager-writer via NSXPC, the helper opens /dev/rdiskN
+// itself with its own FD, and the Tahoe authopen-FD bug never has a
+// chance to fire.
+//
+// Opt-out via `RPI_IMAGER_USE_LEGACY_AUTHOPEN=1` for diagnostic
+// comparison or fallback when the helper isn't installable (older
+// macOS, sandbox refuses SMAppService registration, etc.).
 std::unique_ptr<FileOperations> CreatePlatformFileOperations() {
+  const char* legacy = std::getenv("RPI_IMAGER_USE_LEGACY_AUTHOPEN");
+  if (legacy && legacy[0] == '1') {
+    return std::make_unique<MacOSFileOperations>();
+  }
+  // Also accept the old opt-IN env var so existing scripts don't break.
+  const char* use_xpc = std::getenv("RPI_IMAGER_USE_XPC_HELPER");
+  if (use_xpc && use_xpc[0] == '0') {
+    // Explicit opt-out via the legacy variable name.
+    return std::make_unique<MacOSFileOperations>();
+  }
+  return CreateXpcFileOperations();
+}
+
+std::unique_ptr<FileOperations> CreateInProcessPlatformFileOperations() {
   return std::make_unique<MacOSFileOperations>();
 }
 
-} // namespace rpi_imager 
+} // namespace rpi_imager

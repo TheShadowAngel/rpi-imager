@@ -72,6 +72,14 @@ struct Fat32Config {
   std::uint32_t volume_id = 0x12345678;
 };
 
+// What a partition of a given size works out to at a given cluster size.
+// Both the cluster size chosen for a card and the length of its FATs come out
+// of the same arithmetic, so they are computed together.
+struct Fat32Geometry {
+  std::uint32_t sectors_per_fat;
+  std::uint32_t cluster_count;
+};
+
 // MBR partition entry
 struct __attribute__((packed)) MbrPartitionEntry {
   std::uint8_t status;
@@ -150,15 +158,49 @@ class DiskFormatter {
       const std::string& file_path,
       std::uint64_t file_size_bytes);
 
+  // A file holding a FAT32 filesystem and nothing else -- no partition
+  // table, the filesystem starting at sector nought.
+  //
+  // This is the shape boot.img has: mkfs.vfat over a whole file is what the
+  // POSIX hosts produce, and what the bootloader and mtools both expect. The
+  // Windows build used to ask diskpart to attach the file as a virtual disk
+  // and partition it, which cannot work -- diskpart's `select vdisk` wants a
+  // real VHD with the footer that makes it one, not a file of the right
+  // length.
+  Result<void> FormatFilesystemOnly(
+      const std::string& file_path,
+      std::uint64_t file_size_bytes);
+
  private:
   static constexpr std::uint32_t kSectorSize = 512;
   static constexpr std::uint32_t kPartitionStartSector = 8192;  // 4MB offset
+  // Enough partition for the reserved sectors, both FATs and a root cluster,
+  // with room to spare. Below this the geometry arithmetic in
+  // CalculateFat32Config and WriteBootSector has nothing sensible to produce.
+  static constexpr std::uint32_t kMinimumPartitionSectors = 2048;  // 1MB
   static constexpr std::uint8_t kFat32PartitionType = 0x0C;    // FAT32 LBA
+
+  // FAT32 is defined by its cluster count, not by what the boot sector claims:
+  // the specification reserves volumes with fewer clusters than this for
+  // FAT16, and a driver that enforces the rule -- Windows' does -- will reject
+  // or misread a volume that says FAT32 with fewer. Linux's vfat driver does
+  // not enforce it, which is how the 64 MB image these tests format mounted
+  // cleanly, passed fsck.fat, and still held only 60,944 clusters.
+  static constexpr std::uint32_t kMinimumFat32Clusters = 65525;
 
   std::unique_ptr<FileOperations> file_ops_;
 
   // Convert FileError to FormatError
   FormatError ConvertError(FileError error) const;
+
+  // The size of the partition, in sectors, that both the partition table and
+  // the filesystem inside it must describe.
+  //
+  // MBR holds it in a 32-bit field, so on a device too large for that field
+  // the partition can only cover as much as the field can express and the rest
+  // of the card is unreachable through this table. That is a limitation of
+  // MBR, not a choice -- but it has to be applied in exactly one place.
+  static std::uint32_t PartitionSectorsFor(std::uint64_t device_size_bytes);
 
   // Write MBR with single partition
   Result<void> WriteMbr(std::uint64_t device_size_bytes) const;
@@ -169,8 +211,11 @@ class DiskFormatter {
       std::uint32_t partition_size_sectors) const;
 
   // Helper functions
+  // offset_sectors is where this copy of the boot sector is written; the primary
+  // and the backup at +6 differ there but must record the same partition start.
   Result<void> WriteBootSector(
       std::uint32_t offset_sectors,
+      std::uint32_t partition_start_sectors,
       const Fat32Config& config) const;
 
   Result<void> WriteFsInfo(
@@ -188,6 +233,37 @@ class DiskFormatter {
   // Utility functions
   Fat32Config CalculateFat32Config(std::uint32_t partition_size_sectors) const;
   std::uint32_t CalculateSectorsPerFat(const Fat32Config& config) const;
+
+  // The FAT length and data cluster count a partition works out to. One
+  // function so the cluster size chosen in CalculateFat32Config and the FAT
+  // length written into the boot sector cannot be derived differently.
+  static Fat32Geometry ComputeGeometry(std::uint32_t partition_sectors,
+                                       std::uint32_t sectors_per_cluster,
+                                       std::uint16_t reserved_sectors,
+                                       std::uint8_t num_fats);
+
+#ifdef DISKFORMATTER_ENABLE_TEST_API
+ public:
+  // The arithmetic above, reachable on its own.
+  //
+  // It decides the cluster count, and a volume whose count falls in the wrong
+  // band is read as a FAT16 by everything that opens it. Driving it through a
+  // whole format only reaches the sizes a format is given; asked directly it
+  // can be held to the degenerate ones too.
+  static Fat32Geometry GeometryForTest(std::uint32_t partition_sectors,
+                                       std::uint32_t sectors_per_cluster,
+                                       std::uint16_t reserved_sectors,
+                                       std::uint8_t num_fats) {
+    return ComputeGeometry(partition_sectors, sectors_per_cluster,
+                           reserved_sectors, num_fats);
+  }
+
+ private:
+#endif
+
+  // Whether a partition this size can hold a FAT32 at all, at the cluster
+  // size CalculateFat32Config would pick for it.
+  bool CanHoldFat32(std::uint32_t partition_sectors) const;
   
   Result<void> WriteAtOffset(
       int fd,

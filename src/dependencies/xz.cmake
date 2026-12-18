@@ -1,10 +1,11 @@
 # Bundled liblzma (xz)
 
-set(LIBLZMA_VERSION "5.8.2")
-FetchContent_Declare(xz
+set(LIBLZMA_VERSION "5.8.3")
+rpi_imager_fetch_git_or_vendor(xz
+    VENDOR_DIR xz
+    VENDOR_MARKER CMakeLists.txt
     GIT_REPOSITORY https://github.com/tukaani-project/xz.git
     GIT_TAG v${LIBLZMA_VERSION}
-    ${USE_OVERRIDE_FIND_PACKAGE}
 )
 set(XZ_MICROLZMA_DECODER OFF CACHE BOOL "" FORCE)
 set(XZ_MICROLZMA_ENCODER OFF CACHE BOOL "" FORCE)
@@ -29,6 +30,17 @@ if(NOT xz_POPULATED)
     FetchContent_Populate(xz)
     add_subdirectory(${xz_SOURCE_DIR} ${xz_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
+rpi_imager_sbom_add_component(xz
+    NAME "liblzma (XZ Utils)"
+    VERSION "${LIBLZMA_VERSION}"
+    SUPPLIER "Tukaani Project"
+    VCS_URL "https://github.com/tukaani-project/xz.git"
+    GIT_TAG "v${LIBLZMA_VERSION}"
+    SOURCE_DIR "${xz_SOURCE_DIR}"
+    LICENSE "0BSD"
+    PURL "pkg:github/tukaani-project/xz@v${LIBLZMA_VERSION}"
+    CPE "cpe:2.3:a:tukaani:xz:${LIBLZMA_VERSION}:*:*:*:*:*:*:*"
+    USED_BY rpi-imager libarchive)
 unset(XZ_MICROLZMA_DECODER)
 unset(XZ_MICROLZMA_ENCODER)
 unset(XZ_LZIP_DECODER)
@@ -45,5 +57,4 @@ set(LIBLZMA_LIBRARIES ${xz_BINARY_DIR}/liblzma.a CACHE FILEPATH "" FORCE)
 set(LIBLZMA_HAS_AUTO_DECODER true CACHE BOOL "" FORCE)
 set(LIBLZMA_HAS_EASY_ENCODER true CACHE BOOL "" FORCE)
 set(LIBLZMA_HAS_LZMA_PRESET true CACHE BOOL "" FORCE)
-
 

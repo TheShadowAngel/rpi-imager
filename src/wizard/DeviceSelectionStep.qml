@@ -3,8 +3,9 @@
  * Copyright (C) 2020 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import "../qmlcomponents"
@@ -14,10 +15,7 @@ import RpiImager
 WizardStepBase {
     id: root
     
-    required property ImageWriter imageWriter
-    required property var wizardContainer
-    
-    readonly property HWListModel hwModel: imageWriter.getHWList()
+    readonly property HWListModel hwModel: ImageWriterSingleton.getHWList()
     
     title: qsTr("Select your Raspberry Pi device")
     showNextButton: true
@@ -40,14 +38,17 @@ WizardStepBase {
         
         // Register the ListView for keyboard navigation
         root.registerFocusGroup("device_list", function(){
-            return [hwlist]
+            // When the list could not be fetched, Retry is the only control
+            // on the screen that does anything -- and a ring holding an
+            // empty list holds nothing a keyboard can reach at all.
+            return offlinePlaceholder.visible ? [retryButton] : [hwlist]
         }, 0)
         
         // Initial focus will automatically go to title, then first control (handled by WizardStepBase)
     }
 
     Connections {
-        target: imageWriter
+        target: ImageWriterSingleton
         function onOsListPrepared() {
             // If model was loaded but has no items (we were offline), force reload
             if (root.modelLoaded && root.hwModel && root.hwModel.rowCount() === 0) {
@@ -83,7 +84,7 @@ WizardStepBase {
     }
     
     // Track whether OS list is unavailable (no data loaded)
-    readonly property bool osListUnavailable: imageWriter.isOsListUnavailable
+    readonly property bool osListUnavailable: ImageWriterSingleton.isOsListUnavailable
     
     // Content
     content: [
@@ -94,9 +95,13 @@ WizardStepBase {
         // Offline/fetch failed placeholder (shown when list is empty due to network failure)
         Item {
             id: offlinePlaceholder
+            objectName: "deviceListOfflinePlaceholder"
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: hwlist.count === 0 && root.osListUnavailable
+            // The ring is composed once and asked again only when something
+            // says so. Appearing or going is exactly such a moment.
+            onVisibleChanged: root.rebuildFocusOrder()
             
             ColumnLayout {
                 anchors.centerIn: parent
@@ -106,7 +111,7 @@ WizardStepBase {
                 // Icon or visual indicator
                 Text {
                     text: "⚠"
-                    font.pixelSize: 48
+                    font.pointSize: Math.round(48 * Style.fontScale)
                     color: Style.textDescriptionColor
                     Layout.alignment: Qt.AlignHCenter
                     Accessible.ignored: true
@@ -114,7 +119,7 @@ WizardStepBase {
                 
                 Text {
                     text: qsTr("Unable to load device list")
-                    font.pixelSize: Style.fontSizeHeading
+                    font.pointSize: Style.fontSizeHeading
                     font.family: Style.fontFamilyBold
                     font.bold: true
                     color: Style.formLabelColor
@@ -128,7 +133,7 @@ WizardStepBase {
                 
                 Text {
                     text: qsTr("The device list could not be downloaded. Please check your internet connection and try again.\n\nYou can still write a local image file by pressing Next and selecting 'Use custom' on the following screen.")
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamily
                     color: Style.textDescriptionColor
                     horizontalAlignment: Text.AlignHCenter
@@ -142,11 +147,12 @@ WizardStepBase {
                 
                 ImButton {
                     id: retryButton
+                    objectName: "deviceListRetryButton"
                     text: qsTr("Retry")
                     Layout.alignment: Qt.AlignHCenter
                     accessibleDescription: qsTr("Retry downloading the device list")
                     onClicked: {
-                        imageWriter.beginOSListFetch()
+                        ImageWriterSingleton.beginOSListFetch()
                     }
                 }
             }
@@ -155,6 +161,8 @@ WizardStepBase {
         // Device list (fills available space, hidden when showing offline placeholder)
         SelectionListView {
             id: hwlist
+            itemNoun: qsTr("Raspberry Pi model")
+            itemNounPlural: qsTr("Raspberry Pi models")
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: !offlinePlaceholder.visible
@@ -188,7 +196,10 @@ WizardStepBase {
             }
             
             onCurrentIndexChanged: {
-                root.hasDeviceSelected = currentIndex !== -1
+                // Arrow keys and Enter only highlight a row; enabling Next on
+                // that advanced without a device. Choosing it sets this.
+                if (currentIndex === -1)
+                    root.hasDeviceSelected = false
             }
             
             onItemSelected: function(index, item) {
@@ -249,6 +260,7 @@ WizardStepBase {
             required property string name
             required property string description
             required property string icon
+            required property bool isUsbBootConnected
             required property QtObject model
             
             width: hwlist.width
@@ -258,16 +270,28 @@ WizardStepBase {
             // Accessibility properties
             Accessible.role: Accessible.ListItem
             Accessible.name: hwitem.name + ". " + hwitem.description
+                          + (hwitem.isUsbBootConnected ? ". " + qsTr("Connected via USB") : "")
             Accessible.focusable: true
             Accessible.ignored: false
-            
+            Accessible.selectable: true
+            // The chosen board, not the highlight the arrow keys move.
+            Accessible.selected: root.hasDeviceSelected && root.hwModel.currentIndex === hwitem.index
+            // Switch access and voice control select by action, not by key.
+            Accessible.onPressAction: hwitem.activate()
+
+            function activate() {
+                hwlist.itemSelected(hwitem.index, hwitem)
+            }
+
             Rectangle {
                 id: hwbgrect
                 anchors.fill: parent
                 color: (hwlist.currentIndex === hwitem.index) ? Style.listViewHighlightColor :
                        (hwMouseArea.containsMouse ? Style.listViewHoverRowBackgroundColor : Style.listViewRowBackgroundColor)
                 radius: 0
-                anchors.rightMargin: (hwlist.contentHeight > hwlist.height ? Style.scrollBarWidth : 0)
+                // Unconditional: SelectionListView.qml records why the
+                // conditional form fed back into the layout.
+                anchors.rightMargin: Style.scrollBarWidth
                 Accessible.ignored: true
                 
                 MouseArea {
@@ -276,11 +300,7 @@ WizardStepBase {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     
-                    onClicked: {
-                        // Trigger the itemSelected signal by setting ListView's currentIndex
-                        // This will handle all the selection logic in onItemSelected
-                        hwlist.itemSelected(hwitem.index, hwitem)
-                    }
+                    onClicked: hwitem.activate()
                     
                     onDoubleClicked: {
                         // Double-click acts like pressing Return - select and advance
@@ -325,8 +345,9 @@ WizardStepBase {
                         spacing: Style.spacingXXSmall
                         
                         Text {
+                            textFormat: Text.PlainText
                             text: hwitem.name
-                            font.pixelSize: Style.fontSizeFormLabel
+                            font.pointSize: Style.fontSizeFormLabel
                             font.family: Style.fontFamilyBold
                             font.bold: true
                             color: Style.formLabelColor
@@ -335,12 +356,23 @@ WizardStepBase {
                         }
                         
                         Text {
+                            textFormat: Text.PlainText
                             text: hwitem.description
-                            font.pixelSize: Style.fontSizeDescription
+                            font.pointSize: Style.fontSizeDescription
                             font.family: Style.fontFamily
                             color: Style.textDescriptionColor
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
+                            Accessible.ignored: true
+                        }
+
+                        Text {
+                            text: qsTr("Connected via USB")
+                            font.pointSize: Style.fontSizeDescription
+                            font.family: Style.fontFamily
+                            color: Style.formControlActiveColor
+                            Layout.fillWidth: true
+                            visible: hwitem.isUsbBootConnected
                             Accessible.ignored: true
                         }
                     }

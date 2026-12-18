@@ -3,20 +3,20 @@
  * Copyright (C) 2020 Raspberry Pi Ltd
  */
 
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Material
 import QtQuick.Layouts
+import QtQuick.Window
 import "../qmlcomponents"
 
 import RpiImager
-import ImageOptions
 
 WizardStepBase {
     id: root
     objectName: "writingStep"
-
-    required property ImageWriter imageWriter
-    required property var wizardContainer
 
     title: qsTr("Write image")
     subtitle: {
@@ -31,7 +31,7 @@ WizardStepBase {
     nextButtonText: {
         if (root.isWriting) {
             // Show specific cancel text based on write state
-            if (imageWriter.writeState === ImageWriter.Verifying) {
+            if (ImageWriterSingleton.writeState === ImageWriterSingleton.Verifying) {
                 return qsTr("Skip verification")
             } else {
                 return qsTr("Cancel write")
@@ -44,7 +44,7 @@ WizardStepBase {
     }
     nextButtonAccessibleDescription: {
         if (root.isWriting) {
-            if (imageWriter.writeState === ImageWriter.Verifying) {
+            if (ImageWriterSingleton.writeState === ImageWriterSingleton.Verifying) {
                 return qsTr("Skip verification and finish the write process")
             } else {
                 return qsTr("Cancel the write operation and return to the summary")
@@ -56,15 +56,19 @@ WizardStepBase {
         }
     }
     backButtonAccessibleDescription: qsTr("Return to previous customization step")
-    nextButtonEnabled: root.isWriting || root.isComplete || imageWriter.readyToWrite()
+    nextButtonEnabled: root.isWriting || root.isComplete || (!beginWriteDelay.running && ImageWriterSingleton.readyToWrite())
     showBackButton: true
 
-    property bool isWriting: false
-    property bool isVerifying: false
-    property bool cancelPending: false
-    property bool isFinalising: false
-    property bool isComplete: false
-    property bool confirmOpen: false
+    readonly property bool isWriting: {
+        var s = ImageWriterSingleton.writeState
+        return s === ImageWriterSingleton.Preparing || s === ImageWriterSingleton.Writing ||
+               s === ImageWriterSingleton.Verifying || s === ImageWriterSingleton.Finalizing ||
+               s === ImageWriterSingleton.Cancelling
+    }
+    readonly property bool isVerifying: ImageWriterSingleton.writeState === ImageWriterSingleton.Verifying
+    readonly property bool isCancelling: ImageWriterSingleton.writeState === ImageWriterSingleton.Cancelling
+    readonly property bool isFinalising: ImageWriterSingleton.writeState === ImageWriterSingleton.Finalizing
+    readonly property bool isComplete: ImageWriterSingleton.writeState === ImageWriterSingleton.Succeeded
     property string bottleneckStatus: ""
     property int writeThroughputKBps: 0
     property string operationWarning: ""  // Non-fatal warning message (e.g., sync fallback)
@@ -82,7 +86,7 @@ WizardStepBase {
     )
 
     // Disable back while writing
-    backButtonEnabled: !root.isWriting && !root.cancelPending && !root.isFinalising
+    backButtonEnabled: !root.isWriting
 
     // Content
     content: [
@@ -101,21 +105,16 @@ WizardStepBase {
             Layout.maximumWidth: Style.sectionMaxWidth
             Layout.alignment: Qt.AlignHCenter
             spacing: Style.spacingMedium
-            visible: !root.isWriting && !root.cancelPending && !root.isFinalising && !root.isComplete
+            visible: !root.isWriting && !root.isComplete
 
-            Text {
+            FocusableHeading {
                 id: summaryHeading
                 text: qsTr("Summary")
-                font.pixelSize: Style.fontSizeHeading
+                font.pointSize: Style.fontSizeHeading
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.formLabelColor
                 Layout.fillWidth: true
-                Accessible.role: Accessible.Heading
-                Accessible.name: text
-                Accessible.focusable: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
-                focusPolicy: (root.imageWriter && root.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-                activeFocusOnTab: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
             }
 
             GridLayout {
@@ -125,23 +124,19 @@ WizardStepBase {
                 columnSpacing: Style.formColumnSpacing
                 rowSpacing: Style.spacingSmall
 
-                Text {
+                FocusableText {
                     id: deviceLabel
                     text: CommonStrings.device
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamily
                     color: Style.formLabelColor
-                    Accessible.role: Accessible.StaticText
-                    Accessible.name: text + ": " + (wizardContainer.selectedDeviceName || CommonStrings.noDeviceSelected)
-                    Accessible.focusable: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
-                    focusPolicy: (root.imageWriter && root.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-                    activeFocusOnTab: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
+                    Accessible.name: text + " " + (root.wizardContainer.selectedDeviceName || CommonStrings.noDeviceSelected)
                 }
 
                 MarqueeText {
                     id: deviceValue
-                    text: wizardContainer.selectedDeviceName || CommonStrings.noDeviceSelected
-                    font.pixelSize: Style.fontSizeDescription
+                    text: root.wizardContainer.selectedDeviceName || CommonStrings.noDeviceSelected
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamilyBold
                     font.bold: true
                     color: Style.formLabelColor
@@ -149,23 +144,19 @@ WizardStepBase {
                     Accessible.ignored: true  // Read as part of the label
                 }
 
-                Text {
+                FocusableText {
                     id: osLabel
                     text: qsTr("Operating system:")
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamily
                     color: Style.formLabelColor
-                    Accessible.role: Accessible.StaticText
-                    Accessible.name: text + " " + (wizardContainer.selectedOsName || CommonStrings.noImageSelected)
-                    Accessible.focusable: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
-                    focusPolicy: (root.imageWriter && root.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-                    activeFocusOnTab: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
+                    Accessible.name: text + " " + (root.wizardContainer.selectedOsName || CommonStrings.noImageSelected)
                 }
 
                 MarqueeText {
                     id: osValue
-                    text: wizardContainer.selectedOsName || CommonStrings.noImageSelected
-                    font.pixelSize: Style.fontSizeDescription
+                    text: root.wizardContainer.selectedOsName || CommonStrings.noImageSelected
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamilyBold
                     font.bold: true
                     color: Style.formLabelColor
@@ -173,23 +164,19 @@ WizardStepBase {
                     Accessible.ignored: true  // Read as part of the label
                 }
 
-                Text {
+                FocusableText {
                     id: storageLabel
                     text: CommonStrings.storage
-                    font.pixelSize: Style.fontSizeDescription
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamily
                     color: Style.formLabelColor
-                    Accessible.role: Accessible.StaticText
-                    Accessible.name: text + ": " + (wizardContainer.selectedStorageName || CommonStrings.noStorageSelected)
-                    Accessible.focusable: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
-                    focusPolicy: (root.imageWriter && root.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-                    activeFocusOnTab: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
+                    Accessible.name: text + " " + (root.wizardContainer.selectedStorageName || CommonStrings.noStorageSelected)
                 }
 
                 MarqueeText {
                     id: storageValue
-                    text: wizardContainer.selectedStorageName || CommonStrings.noStorageSelected
-                    font.pixelSize: Style.fontSizeDescription
+                    text: root.wizardContainer.selectedStorageName || CommonStrings.noStorageSelected
+                    font.pointSize: Style.fontSizeDescription
                     font.family: Style.fontFamilyBold
                     font.bold: true
                     color: Style.formLabelColor
@@ -206,21 +193,16 @@ WizardStepBase {
             Layout.maximumWidth: Style.sectionMaxWidth
             Layout.alignment: Qt.AlignHCenter
             spacing: Style.spacingMedium
-            visible: !root.isWriting && !root.cancelPending && !root.isFinalising && !root.isComplete && root.anyCustomizationsApplied
+            visible: !root.isWriting && !root.isComplete && root.anyCustomizationsApplied
 
-            Text {
+            FocusableHeading {
                 id: customizationsHeading
                 text: qsTr("Customisations to apply:")
-                font.pixelSize: Style.fontSizeHeading
+                font.pointSize: Style.fontSizeHeading
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.formLabelColor
                 Layout.fillWidth: true
-                Accessible.role: Accessible.Heading
-                Accessible.name: text
-                Accessible.focusable: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
-                focusPolicy: (root.imageWriter && root.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-                activeFocusOnTab: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
             }
 
             ScrollView {
@@ -230,26 +212,28 @@ WizardStepBase {
                 Layout.maximumHeight: Math.round(root.height * 0.4)
                 clip: true
                 activeFocusOnTab: true
+                focusPolicy: Qt.TabFocus
                 Accessible.role: Accessible.List
                 Accessible.name: {
                     // Build a list of visible customizations to announce
                     var items = []
-                    if (wizardContainer.hostnameConfigured) items.push(CommonStrings.hostnameConfigured)
-                    if (wizardContainer.localeConfigured) items.push(CommonStrings.localeConfigured)
-                    if (wizardContainer.userConfigured) items.push(CommonStrings.userAccountConfigured)
-                    if (wizardContainer.wifiConfigured) items.push(CommonStrings.wifiConfigured)
-                    if (wizardContainer.sshEnabled) items.push(CommonStrings.sshEnabled)
-                    if (wizardContainer.piConnectEnabled) items.push(CommonStrings.piConnectEnabled)
-                    if (wizardContainer.featUsbGadgetEnabled) items.push(CommonStrings.usbGadgetEnabled)
-                    if (wizardContainer.ifI2cEnabled) items.push(CommonStrings.i2cEnabled)
-                    if (wizardContainer.ifSpiEnabled) items.push(CommonStrings.spiEnabled)
-                    if (wizardContainer.if1WireEnabled) items.push(CommonStrings.onewireEnabled)
-                    if (wizardContainer.ifSerial !== "" && wizardContainer.ifSerial !== "Disabled") items.push(CommonStrings.serialConfigured)
+                    if (root.wizardContainer.hostnameConfigured) items.push(CommonStrings.hostnameConfigured)
+                    if (root.wizardContainer.localeConfigured) items.push(CommonStrings.localeConfigured)
+                    if (root.wizardContainer.userConfigured) items.push(CommonStrings.userAccountConfigured)
+                    if (root.wizardContainer.wifiConfigured) items.push(CommonStrings.wifiConfigured)
+                    if (root.wizardContainer.sshEnabled) items.push(CommonStrings.sshEnabled)
+                    if (root.wizardContainer.piConnectEnabled) items.push(CommonStrings.piConnectEnabled)
+                    if (root.wizardContainer.featUsbGadgetEnabled) items.push(CommonStrings.usbGadgetEnabled)
+                    if (root.wizardContainer.ifI2cEnabled) items.push(CommonStrings.i2cEnabled)
+                    if (root.wizardContainer.ifSpiEnabled) items.push(CommonStrings.spiEnabled)
+                    if (root.wizardContainer.if1WireEnabled) items.push(CommonStrings.onewireEnabled)
+                    if (root.wizardContainer.ifSerial !== "" && root.wizardContainer.ifSerial !== "Disabled") items.push(CommonStrings.serialConfigured)
                     
                     return items.length + " " + (items.length === 1 ? qsTr("customization") : qsTr("customizations")) + ": " + items.join(", ")
                 }
                 contentItem: Flickable {
                     id: customizationsFlickable
+                    objectName: "writeSummaryFlickable"
                     contentWidth: width
                     contentHeight: customizationsColumn.implicitHeight
                     interactive: contentHeight > height
@@ -270,17 +254,17 @@ WizardStepBase {
                         id: customizationsColumn
                         width: parent.width
                         spacing: Style.spacingXSmall
-                        Text { text: "• " + CommonStrings.hostnameConfigured;      font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.hostnameConfigured;         Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.localeConfigured;        font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.localeConfigured;           Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.userAccountConfigured;   font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.userConfigured;             Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.wifiConfigured;          font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.wifiConfigured;             Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.sshEnabled;              font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.sshEnabled;                 Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.piConnectEnabled;        font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.piConnectEnabled;           Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.usbGadgetEnabled;        font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.featUsbGadgetEnabled;       Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.i2cEnabled;              font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.ifI2cEnabled;               Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.spiEnabled;              font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.ifSpiEnabled;               Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.onewireEnabled;          font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.if1WireEnabled;             Accessible.role: Accessible.ListItem; Accessible.name: text }
-                        Text { text: "• " + CommonStrings.serialConfigured;        font.pixelSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: wizardContainer.ifSerial !== "" && wizardContainer.ifSerial !== "Disabled"; Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.hostnameConfigured;      font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.hostnameConfigured;         Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.localeConfigured;        font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.localeConfigured;           Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.userAccountConfigured;   font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.userConfigured;             Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.wifiConfigured;          font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.wifiConfigured;             Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.sshEnabled;              font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.sshEnabled;                 Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.piConnectEnabled;        font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.piConnectEnabled;           Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.usbGadgetEnabled;        font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.featUsbGadgetEnabled;       Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.i2cEnabled;              font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.ifI2cEnabled;               Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.spiEnabled;              font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.ifSpiEnabled;               Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.onewireEnabled;          font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.if1WireEnabled;             Accessible.role: Accessible.ListItem; Accessible.name: text }
+                        Text { textFormat: Text.PlainText; text: "• " + CommonStrings.serialConfigured;        font.pointSize: Style.fontSizeDescription; font.family: Style.fontFamily; color: Style.formLabelColor;     visible: root.wizardContainer.ifSerial !== "" && root.wizardContainer.ifSerial !== "Disabled"; Accessible.role: Accessible.ListItem; Accessible.name: text }
                     }
                 }
                 ScrollBar.vertical: ScrollBar {
@@ -297,44 +281,57 @@ WizardStepBase {
             Layout.maximumWidth: Style.sectionMaxWidth
             Layout.alignment: Qt.AlignHCenter
             spacing: Style.spacingMedium
-            visible: root.isWriting || root.cancelPending || root.isFinalising || root.isComplete
+            visible: root.isWriting || root.isComplete
 
-            Text {
+            FocusableText {
                 id: progressText
+                objectName: "writeProgressText"
                 text: qsTr("Starting write process...")
-                font.pixelSize: Style.fontSizeHeading
+                font.pointSize: Style.fontSizeHeading
                 font.family: Style.fontFamilyBold
                 font.bold: true
                 color: Style.formLabelColor
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
+                // Not every line here is a percentage: onPreparationStatusUpdate
+                // puts the writer's own steps in this same element, and a
+                // translation of one is as long as the language makes it.
+                // Text does not clip, so with no wrap mode a line wider
+                // than the column paints straight through the step and
+                // over the sidebar beside it.
+                wrapMode: Text.Wrap
                 Accessible.role: Accessible.StatusBar
-                Accessible.name: text
-                Accessible.focusable: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
-                focusPolicy: (root.imageWriter && root.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-                activeFocusOnTab: root.imageWriter ? root.imageWriter.isScreenReaderActive() : false
             }
 
             ProgressBar {
                 id: progressBar
+                objectName: "writeProgressBar"
                 Layout.fillWidth: true
                 Layout.preferredHeight: Style.spacingLarge
                 value: 0
                 from: 0
                 to: 100
                 indeterminate: root.isIndeterminateProgress && !root.isVerifying && !root.isFinalising
+                               && !PlatformHelper.prefersReducedMotion
 
                 Material.accent: Style.progressBarVerifyForegroundColor
                 Material.background: Style.progressBarBackgroundColor
-                visible: (root.isWriting || root.isFinalising)
+                visible: root.isWriting
                 Accessible.role: Accessible.ProgressBar
                 Accessible.name: qsTr("Write progress")
+                // The description is the only place the figure can go: the
+                // attached Accessible object carries no value, minimum or
+                // maximum in Qt 6.11, so the role is all a reader gets from
+                // the bar itself. Navigating to it reads the percentage from
+                // here; hearing it without navigating is what the
+                // announcements below are for.
                 Accessible.description: progressText.text
             }
             
             // Bottleneck status indicator - shows what's limiting progress
             Text {
                 id: bottleneckText
+                textFormat: Text.PlainText
                 text: {
                     if (root.bottleneckStatus !== "") {
                         if (root.writeThroughputKBps > 0) {
@@ -344,7 +341,7 @@ WizardStepBase {
                     }
                     return ""
                 }
-                font.pixelSize: Style.fontSizeSmall
+                font.pointSize: Style.fontSizeSmall
                 font.family: Style.fontFamily
                 color: Style.formLabelDisabledColor
                 Layout.fillWidth: true
@@ -355,8 +352,9 @@ WizardStepBase {
             // Operation warning (e.g., sync fallback due to slow device)
             Text {
                 id: operationWarningText
+                textFormat: Text.PlainText
                 text: "⚠ " + root.operationWarning
-                font.pixelSize: Style.fontSizeSmall
+                font.pointSize: Style.fontSizeSmall
                 font.family: Style.fontFamily
                 color: "#FFA500"  // Orange/amber for warning
                 Layout.fillWidth: true
@@ -375,16 +373,15 @@ WizardStepBase {
     onNextClicked: {
         if (root.isWriting) {
             // If we're in verification phase, skip verification and let write complete successfully
-            if (imageWriter.writeState === ImageWriter.Verifying) {
-                imageWriter.skipCurrentVerification()
+            if (ImageWriterSingleton.writeState === ImageWriterSingleton.Verifying) {
+                ImageWriterSingleton.skipCurrentVerification()
             } else {
                 // Cancel the actual write operation
-                root.cancelPending = true
-                root.isVerifying = false
-                root.isFinalising = true
                 progressBar.value = 100
-                progressText.text = qsTr("Finalising…")
-                imageWriter.cancelWrite()
+                // The ASCII form, as in the two handlers below: one
+                // user-visible state, one translatable string.
+                progressText.text = qsTr("Finalising...")
+                ImageWriterSingleton.cancelWrite()
             }
         } else if (!root.isComplete) {
             // If warnings are disabled, skip the confirmation dialog
@@ -401,7 +398,6 @@ WizardStepBase {
     }
 
     function onFinalizing() {
-        root.isVerifying = false
         progressText.text = qsTr("Finalising...")
         progressBar.value = 100
     }
@@ -409,7 +405,7 @@ WizardStepBase {
     // Confirmation dialog
     BaseDialog {
         id: confirmDialog
-        imageWriter: root.imageWriter
+        objectName: "confirmWriteDialog"
         parent: root.Window.window ? root.Window.window.overlayRootItem : undefined
         anchors.centerIn: parent
 
@@ -428,7 +424,7 @@ WizardStepBase {
         Component.onCompleted: {
             registerFocusGroup("warning", function(){ 
                 // Only include warning texts when screen reader is active (otherwise they're not focusable)
-                if (confirmDialog.imageWriter && confirmDialog.imageWriter.isScreenReaderActive()) {
+                if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                     return [warningText, permanentText]
                 }
                 return []
@@ -442,10 +438,11 @@ WizardStepBase {
         onOpened: {
             // If a screen reader is active, bypass the timer - screen reader users
             // need time to hear the content, not wait for a visual countdown
-            if (confirmDialog.imageWriter && confirmDialog.imageWriter.isScreenReaderActive()) {
+            if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                 allowAccept = true
                 countdown = 0
                 rebuildFocusOrder()
+                focusInitialItem()
             } else {
                 allowAccept = false
                 countdown = 2
@@ -459,43 +456,34 @@ WizardStepBase {
         }
 
         // Dialog content - now using BaseDialog's contentLayout
-        Text {
+        FocusableHeading {
             id: warningText
-            text: qsTr("You are about to ERASE all data on: %1").arg(wizardContainer.selectedStorageName || qsTr("the storage device"))
-            font.pixelSize: Style.fontSizeHeading
+            text: qsTr("You are about to ERASE all data on: %1").arg(root.wizardContainer.selectedStorageName || qsTr("the storage device"))
+            font.pointSize: Style.fontSizeHeading
             font.family: Style.fontFamilyBold
             font.bold: true
             color: Style.formLabelErrorColor
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
-            Accessible.role: Accessible.Heading
-            Accessible.name: text
             Accessible.ignored: false
-            Accessible.focusable: confirmDialog.imageWriter ? confirmDialog.imageWriter.isScreenReaderActive() : false
-            focusPolicy: (confirmDialog.imageWriter && confirmDialog.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-            activeFocusOnTab: confirmDialog.imageWriter ? confirmDialog.imageWriter.isScreenReaderActive() : false
         }
 
-        Text {
+        FocusableText {
             id: permanentText
             text: qsTr("This action is PERMANENT and CANNOT be undone.")
-            font.pixelSize: Style.fontSizeFormLabel
+            font.pointSize: Style.fontSizeFormLabel
             font.family: Style.fontFamilyBold
             color: Style.formLabelColor
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
-            Accessible.role: Accessible.StaticText
-            Accessible.name: text
             Accessible.ignored: false
-            Accessible.focusable: confirmDialog.imageWriter ? confirmDialog.imageWriter.isScreenReaderActive() : false
-            focusPolicy: (confirmDialog.imageWriter && confirmDialog.imageWriter.isScreenReaderActive()) ? Qt.TabFocus : Qt.NoFocus
-            activeFocusOnTab: confirmDialog.imageWriter ? confirmDialog.imageWriter.isScreenReaderActive() : false
         }
 
         Text {
             id: waitText
+            textFormat: Text.PlainText
             text: qsTr("Please wait... %1").arg(confirmDialog.countdown)
-            font.pixelSize: Style.fontSizeFormLabel
+            font.pointSize: Style.fontSizeFormLabel
             font.family: Style.fontFamily
             color: Style.textMetadataColor
             horizontalAlignment: Text.AlignRight
@@ -514,6 +502,7 @@ WizardStepBase {
 
             ImButton {
                 id: cancelButton
+                objectName: "confirmWriteCancelButton"
                 text: CommonStrings.cancel
                 accessibleDescription: qsTr("Cancel and return to the write summary without erasing the storage device")
                 activeFocusOnTab: true
@@ -522,6 +511,7 @@ WizardStepBase {
 
             ImButtonRed {
                 id: acceptBtn
+                objectName: "confirmWriteAcceptButton"
                 text: confirmDialog.allowAccept ? qsTr("I understand, erase and write") : qsTr("Please wait...")
                 accessibleDescription: qsTr("Confirm erasure and begin writing the image to the storage device")
                 enabled: confirmDialog.allowAccept
@@ -532,9 +522,6 @@ WizardStepBase {
                 }
             }
         }
-
-        // Bottom spacer to balance the dialog's internal top padding
-        Item { Layout.preferredHeight: Style.cardPadding }
     }
 
     // Delay accept for 2 seconds - moved outside dialog content
@@ -548,8 +535,10 @@ WizardStepBase {
             if (confirmDialog.countdown <= 0) {
                 confirmDelay.stop()
                 confirmDialog.allowAccept = true
-                // Rebuild focus order now that buttons are visible
+                // Rebuild focus order now that buttons are visible, then move
+                // focus onto Cancel so Tab/Enter work without a mouse click.
                 confirmDialog.rebuildFocusOrder()
+                confirmDialog.focusInitialItem()
             }
         }
     }
@@ -558,23 +547,104 @@ WizardStepBase {
     // to avoid OS authentication prompts being cancelled by focus changes.
     Timer {
         id: beginWriteDelay
+        objectName: "beginWriteDelayTimer"
         interval: 300
         running: false
         repeat: false
         onTriggered: {
             // Ensure our window regains focus before elevating privileges
             root.forceActiveFocus()
-            root.isWriting = true
-            wizardContainer.isWriting = true
             root.bottleneckStatus = ""
             root.writeThroughputKBps = 0
             root.operationWarning = ""
             // Check if extract size is known upfront (e.g., gz files can't reliably store sizes >4GB)
-            root.isIndeterminateProgress = !imageWriter.isExtractSizeKnown()
+            root.isIndeterminateProgress = !ImageWriterSingleton.isExtractSizeKnown()
             progressText.text = qsTr("Starting write process...")
             progressBar.value = 0
-            Qt.callLater(function(){ imageWriter.startWrite() })
+            ImageWriterSingleton.startWrite()
         }
+    }
+
+    // What was last spoken, so a percentage crawling from 41 to 42 does not
+    // interrupt whatever is being read. Reset when the phase changes, so
+    // verification starts announcing again from its own beginning.
+    property int lastSpokenDecile: -1
+    property int lastSpokenBlock: -1
+    property string lastSpokenPhase: ""
+
+    // Decides what to announce for this phase and percentage, and remembers
+    // it. Returns "" when there is nothing new to say. Kept apart from the
+    // speaking so a test can walk a run of percentages through it.
+    function progressAnnouncement(phase, percent) {
+        if (phase !== root.lastSpokenPhase) {
+            root.lastSpokenPhase = phase
+            root.lastSpokenDecile = -1
+            root.lastSpokenBlock = -1
+        }
+        // Not bounded at a hundred. It used to be, which meant that on a run
+        // whose total was understated the label said 200% and the screen
+        // reader said a hundred -- the one user who could not see the label
+        // was the one told nothing was wrong.
+        var shown = Math.max(0, Math.round(percent))
+        var decile = Math.floor(shown / 10)
+        if (decile === root.lastSpokenDecile)
+            return ""
+        root.lastSpokenDecile = decile
+        return phase === "verify" ? qsTr("Verifying, %1 percent").arg(shown)
+                                  : qsTr("Writing, %1 percent").arg(shown)
+    }
+
+    // The same, for a write whose total is not known -- a gzip over 4 GB
+    // says nothing about its size, so there is no percentage to count and
+    // the milestones are megabytes instead.
+    function bytesAnnouncement(megabytes) {
+        if (root.lastSpokenPhase !== "bytes") {
+            root.lastSpokenPhase = "bytes"
+            root.lastSpokenDecile = -1
+            root.lastSpokenBlock = -1
+        }
+        var block = Math.floor(Math.max(0, megabytes) / 256)
+        if (block === root.lastSpokenBlock)
+            return ""
+        root.lastSpokenBlock = block
+        return qsTr("Writing, %1 megabytes written").arg(Math.round(megabytes))
+    }
+
+    // Whether this run has already said the total was wrong.
+    property bool overrunReported: false
+
+    // A percentage past a hundred means the declared size was wrong.
+    //
+    // It is only ever shown when the size was called reliable -- an xz index,
+    // a zstd frame header, a raw file's own length, or an archive's declared
+    // total. The one format that cannot be trusted is already excluded: gzip
+    // records the original size modulo 4 GiB, so imagesizeparser refuses it
+    // as a divisor and the step counts megabytes instead. So an overrun here
+    // is not a limitation, it is one of those four being wrong.
+    //
+    // Which is why it is shown rather than clamped. It is the only sign
+    // anybody gets, and a figure nobody sees is a figure nobody reports -- so
+    // the label keeps it, the announcement says the same number, and both
+    // figures go to the log once per run for whoever reads the report. The
+    // bar is the one thing that cannot follow: it has a range, and above it
+    // it simply sits full.
+    function percentageOf(now, total) {
+        if (!(total > 0))
+            return 0
+        var percent = (now / total) * 100
+        if (percent > 100 && !root.overrunReported) {
+            root.overrunReported = true
+            console.warn("write progress past 100%: " + now
+                         + " bytes written against a declared total of " + total
+                         + " -- the image is larger than its container said")
+        }
+        return percent
+    }
+
+    function speak(message) {
+        if (message && message.length > 0
+                && ImageWriterSingleton.screenReaderActive)
+            ImageWriterSingleton.announceToScreenReader(message)
     }
 
     function onDownloadProgress(now, total) {
@@ -588,58 +658,61 @@ WizardStepBase {
                 // Show indeterminate progress with bytes written (in human-readable format)
                 var bytesWrittenMB = Math.round(now / (1024 * 1024))
                 progressText.text = qsTr("Writing... %1 MB written").arg(bytesWrittenMB)
+                root.speak(root.bytesAnnouncement(bytesWrittenMB))
             } else {
-                var progress = total > 0 ? (now / total) * 100 : 0
+                var progress = root.percentageOf(now, total)
                 progressBar.value = progress
                 progressText.text = qsTr("Writing... %1%").arg(Math.round(progress))
+                root.speak(root.progressAnnouncement("write", progress))
             }
         }
     }
 
     function onVerifyProgress(now, total) {
         if (root.isWriting) {
-            root.isVerifying = true
-            root.bottleneckStatus = ""  // Clear write bottleneck during verification
             root.operationWarning = ""  // Clear write warnings during verification
-            var progress = total > 0 ? (now / total) * 100 : 0
+            var progress = root.percentageOf(now, total)
             progressBar.value = progress
             progressText.text = qsTr("Verifying... %1%").arg(Math.round(progress))
+            root.speak(root.progressAnnouncement("verify", progress))
         }
     }
 
     function onPreparationStatusUpdate(msg) {
         if (root.isWriting) {
             progressText.text = msg
+            // These are the steps before any percentage exists -- mounting,
+            // unmounting, asking for authorisation -- and they are where a
+            // run appears to have stopped if nothing says otherwise.
+            root.speak(msg)
         }
     }
 
     // Update isWriting state when write completes
     Connections {
-        target: imageWriter
+        target: ImageWriterSingleton
         function onSuccess() {
-            root.isWriting = false
-            wizardContainer.isWriting = false
-            root.cancelPending = false
-            root.isFinalising = false
-            root.isComplete = true
             progressText.text = qsTr("Write completed successfully!")
+            root.speak(progressText.text)
 
             // Automatically advance to the done screen
-            wizardContainer.nextStep()
+            root.wizardContainer.nextStep()
         }
         function onError(msg) {
-            root.isWriting = false
-            wizardContainer.isWriting = false
-            root.cancelPending = false
-            root.isFinalising = false
             progressText.text = qsTr("Write failed: %1").arg(msg)
+            root.speak(progressText.text)
         }
 
         function onFinalizing() {
-            if (root.isWriting || root.cancelPending) {
-                root.isVerifying = false
-                root.isFinalising = true
-                progressText.text = qsTr("Finalising…")
+            if (root.isWriting) {
+                // Same string as onFinalizing() above, deliberately. It used
+                // to differ by its ellipsis -- "Finalising…" here against
+                // "Finalising..." there -- which made one user-visible state
+                // into two translatable strings. Translators duly did both,
+                // and German ended up with "Finalisiere..." for one and
+                // "Finalisiere...." for the other. The ASCII form is kept
+                // because more locales have already translated it.
+                progressText.text = qsTr("Finalising...")
                 progressBar.value = 100
             }
         }
@@ -655,7 +728,12 @@ WizardStepBase {
     }
     
     // Focus management - rebuild when visibility changes between phases
-    onIsWritingChanged: rebuildFocusOrder()
+    onIsWritingChanged: {
+        rebuildFocusOrder()
+        // A new run has nothing reported against it yet.
+        if (root.isWriting)
+            root.overrunReported = false
+    }
     onIsCompleteChanged: rebuildFocusOrder()
     onAnyCustomizationsAppliedChanged: rebuildFocusOrder()
     
@@ -665,7 +743,7 @@ WizardStepBase {
             var items = []
             if (summaryLayout.visible) {
                 // Only include text labels when screen reader is active
-                if (root.imageWriter && root.imageWriter.isScreenReaderActive()) {
+                if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                     items.push(summaryHeading)
                     items.push(deviceLabel)
                     items.push(osLabel)
@@ -680,7 +758,7 @@ WizardStepBase {
             var items = []
             if (customLayout.visible) {
                 // Only include heading when screen reader is active; always include scroll view
-                if (root.imageWriter && root.imageWriter.isScreenReaderActive()) {
+                if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                     items.push(customizationsHeading)
                 }
                 items.push(customizationsScrollView)
@@ -693,7 +771,7 @@ WizardStepBase {
             var items = []
             if (progressLayout.visible) {
                 // Only include progress text when screen reader is active
-                if (root.imageWriter && root.imageWriter.isScreenReaderActive()) {
+                if (ImageWriterSingleton && ImageWriterSingleton.screenReaderActive) {
                     items.push(progressText)
                 }
                 // Always include progress bar when visible (during writing)

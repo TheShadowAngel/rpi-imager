@@ -7,6 +7,7 @@
 #define FILE_OPERATIONS_MACOS_H_
 
 #include "../file_operations.h"
+#include "../posix_write_error.h"
 #include <dispatch/dispatch.h>
 #include <atomic>
 #include <chrono>
@@ -60,6 +61,13 @@ class MacOSFileOperations : public FileOperations {
   // Get the last errno error code
   int GetLastErrorCode() const override;
 
+  // Turn that errno into something the user can act on. Shared with the
+  // other POSIX platform, because the mapping is the kernel's rather than
+  // either system's.
+  WriteErrorClass ClassifyLastWriteError() const override {
+    return ClassifyPosixWriteErrno(last_error_code_);
+  }
+
   // Check if direct I/O is enabled
   bool IsDirectIOEnabled() const override { return using_direct_io_; }
   
@@ -79,6 +87,7 @@ class MacOSFileOperations : public FileOperations {
   bool SetAsyncQueueDepth(int depth) override;
   int GetAsyncQueueDepth() const override { return async_queue_depth_; }
   bool IsAsyncIOSupported() const override { return true; }
+
   FileError AsyncWriteSequential(const std::uint8_t* data, std::size_t size, 
                                   AsyncWriteCallback callback = nullptr) override;
   int GetPendingWriteCount() const override { return pending_writes_.load(); }
@@ -90,6 +99,9 @@ class MacOSFileOperations : public FileOperations {
   // GetAsyncIOStats() inherited from FileOperations base class
 
  private:
+  // Shared tail of OpenDevice, for a device fd however it was obtained.
+  FileError FinishOpeningDevice();
+
   int fd_;
   std::string current_path_;
   int last_error_code_;
@@ -99,6 +111,9 @@ class MacOSFileOperations : public FileOperations {
   int async_queue_depth_;
   std::atomic<int> pending_writes_;
   std::atomic<bool> cancelled_;
+  // User cancel only: AttemptSyncFallback() also sets cancelled_, and its
+  // replay needs queued blocks to keep their buffers until they run.
+  std::atomic<bool> discard_queued_{false};
   std::atomic<FileError> first_async_error_;
   dispatch_queue_t async_queue_;
   dispatch_semaphore_t queue_semaphore_;  // Limits in-flight writes
@@ -117,7 +132,36 @@ class MacOSFileOperations : public FileOperations {
   std::uint64_t next_write_id_;
   mutable std::mutex pending_writes_mutex_;
   std::map<std::uint64_t, PendingAsyncWrite> pending_writes_map_;
-  
+
+  // ---- Alignment fix-up for /dev/rdisk* I/O ----------------------------
+  //
+  // macOS raw block devices (/dev/rdisk*) reject pwrite()/read()/pread()
+  // with EINVAL when the length isn't a multiple of the logical block
+  // size. libarchive's zstd decompressor in particular emits chunks of
+  // arbitrary length; without intervention the write fails mid-stream
+  // ("Error writing to device", typically partway through a .img.zst).
+  //
+  // For writes we coalesce unaligned residue into a per-instance tail
+  // buffer so emitted pwrites are always aligned; the trailing partial
+  // block is committed via read-modify-write on Flush/ForceSync/Close.
+  // For reads we round the syscall length up to the next block, then
+  // only return the originally-requested bytes to the caller.
+  std::uint32_t logical_block_size_ = 512;
+  mutable std::mutex tail_mutex_;
+  std::vector<std::uint8_t> tail_bytes_;   // 0..(BS-1) bytes
+  std::uint64_t tail_offset_ = 0;          // device offset where tail belongs
+
+  // Aligned write: takes the alignment lock, prepends any contiguous
+  // tail to (data,size), pwrites the block-aligned portion at offset,
+  // stashes the new residue. Returns the logical bytes committed
+  // (== size on success, regardless of how it was decomposed) or -1
+  // with errno on the underlying pwrite failure.
+  ssize_t PwriteAligned(const std::uint8_t* data, std::size_t size,
+                          std::uint64_t offset);
+  // Flush any pending tail via read-modify-write. Called from Flush /
+  // ForceSync / Close. 0 on success, -1 with errno on I/O failure.
+  int FlushAlignTail();
+
   FileError OpenInternal(const char* path, int flags, mode_t mode = 0);
   
   // Helper to determine if path is a block device

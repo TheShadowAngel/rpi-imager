@@ -1,11 +1,12 @@
 # Bundled libcurl
 
-set(CURL_VERSION "8.17.0")
+set(CURL_VERSION "8.23.0")
 string(REPLACE "." "_" CURL_TAG ${CURL_VERSION})
-FetchContent_Declare(curl
+rpi_imager_fetch_git_or_vendor(curl
+    VENDOR_DIR curl
+    VENDOR_MARKER CMakeLists.txt
     GIT_REPOSITORY https://github.com/curl/curl.git
     GIT_TAG curl-${CURL_TAG}
-    ${USE_OVERRIDE_FIND_PACKAGE}
 )
 set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
 set(BUILD_LIBCURL_DOCS OFF CACHE BOOL "" FORCE)
@@ -40,7 +41,7 @@ set(CURL_DISABLE_DOH ON CACHE BOOL "" FORCE)
 set(CURL_DISABLE_HSTS ON CACHE BOOL "" FORCE)
 set(CURL_DISABLE_IPFS ON CACHE BOOL "" FORCE)
 set(CURL_DISABLE_WEBSOCKETS ON CACHE BOOL "" FORCE)
-set(CURL_DISABLE_PROXY ON CACHE BOOL "" FORCE)
+set(CURL_DISABLE_PROXY OFF CACHE BOOL "" FORCE)
 set(CURL_DISABLE_QUIC ON CACHE BOOL "" FORCE)
 set(CURL_DISABLE_FORM_API ON CACHE BOOL "" FORCE)
 set(CURL_DISABLE_MIME ON CACHE BOOL "" FORCE)
@@ -81,6 +82,16 @@ if(NOT curl_POPULATED)
     FetchContent_Populate(curl)
     add_subdirectory(${curl_SOURCE_DIR} ${curl_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
+rpi_imager_sbom_add_component(curl
+    NAME "libcurl"
+    VERSION "${CURL_VERSION}"
+    SUPPLIER "curl project"
+    VCS_URL "https://github.com/curl/curl.git"
+    GIT_TAG "curl-${CURL_TAG}"
+    SOURCE_DIR "${curl_SOURCE_DIR}"
+    LICENSE "curl"
+    PURL "pkg:github/curl/curl@curl-${CURL_TAG}"
+    CPE "cpe:2.3:a:haxx:libcurl:${CURL_VERSION}:*:*:*:*:*:*:*")
 
 unset(BUILD_CURL_EXE)
 unset(BUILD_LIBCURL_DOCS)
